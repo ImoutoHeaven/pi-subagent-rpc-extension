@@ -81,9 +81,9 @@ export type Request =
 	 * `notes`: the ids of the notices that branch holds; the reply holds the others still pending.
 	 * `board`: the branch's board cursor; with it, the reply also holds a one-line digest of the board posts after it that `seen` lacks,
 	 * and the cursor that digest moves it to.
-	 * `boundary`: the member is at a safe point, between tool results and its next model request; the reply's `stop` asks it to end its run there.
+	 * `boundary`: the member is at a safe point (`"turn"` after tool results, or `"settle"` when continuing from settle); the reply's `stop` asks it to end its run there.
 	 */
-	| { op: "inbox"; seen: number[]; notes: string[]; board?: number; boundary?: boolean }
+	| { op: "inbox"; seen: number[]; notes: string[]; board?: number; boundary?: "turn" | "settle" }
 	/** `mark`: the id of the latest compaction on the member's branch, or empty; a new one resets what its team footers count as seen. */
 	| { op: "wait"; seen: number[]; notes: string[]; ms: number; mark: string }
 	/** After a manual compaction: the reply's `text`, if any, is the main agent's message to append after the summary, with `keep` in its details. */

@@ -49,7 +49,7 @@ export default function setupChild(pi: ExtensionAPI) {
 	 * Pulls the messages the branch lacks and, with `digest`, the board digest and the cursor it moves to; notices and the digest carry seq 0.
 	 * At a safe point (`boundary`), `stop` asks the run to end there.
 	 */
-	const pull = async (ctx: ExtensionContext, digest = false, boundary = false) => {
+	const pull = async (ctx: ExtensionContext, digest = false, boundary?: "turn" | "settle") => {
 		const board = digest ? { board: boardCursor(ctx.sessionManager.getBranch(), teamId) } : {};
 		const { messages = [], board: cursor, stop } = await ask(ctx, { op: "inbox", ...held(ctx), ...board, ...(boundary ? { boundary } : {}) }, ctx.signal);
 		return { messages, cursor, stop };
@@ -104,7 +104,7 @@ export default function setupChild(pi: ExtensionAPI) {
 	// abort or compaction stops the run, and its switch takes effect, between finished tool calls and the next model request.
 	pi.on("turn_end", async (event, ctx) => {
 		if (event.outcome !== "completed" || !event.toolResults.length) return;
-		const { messages, cursor, stop } = await pull(ctx, true, true);
+		const { messages, cursor, stop } = await pull(ctx, true, "turn");
 		if (stop) return ctx.abort();
 		if (messages.length) return { entries: [...event.entries, ...drafts(messages, cursor)] };
 	});
@@ -122,7 +122,8 @@ export default function setupChild(pi: ExtensionAPI) {
 	// A message that arrived while the member wrote its final reply continues the same run; a digest alone never does, so it is not asked for.
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (event.outcome !== "completed") return;
-		const { messages } = await pull(ctx);
+		const { messages, stop } = await pull(ctx, false, "settle");
+		if (stop) return ctx.abort();
 		if (messages.length) return { entries: [...event.entries, ...drafts(messages)], continue: true };
 	});
 }

@@ -98,7 +98,7 @@ export interface TeamHost {
 	 * with the number of messages pending.
 	 */
 	waitForMain(ms: number, signal?: AbortSignal): Promise<{ count: number; finished?: string }>;
-	/** The main agent asked to stop, compact, or switch running member `name` at its next safe point. */
+	/** The main agent asked to stop, compact, switch, or rewind running member `name` at its next safe point. */
 	interrupted(name: string): boolean;
 	/** The context use of `name`, main or a member, such as `ctx 212K/300K 71%`; empty until known. */
 	ctx(name: string): string;
@@ -712,7 +712,7 @@ export function createTeam(pi: ExtensionAPI, host: TeamHost) {
 		/** Whether the main agent retired member `name`. */
 		isRetired: (name: string) => retired.has(name),
 
-		/** Ends member `name`'s wait, so it reaches its next safe point, where the main agent's stop, compaction, or switch applies. */
+		/** Ends member `name`'s wait, so it reaches its next safe point, where the main agent's stop, compaction, switch, or rewind applies. */
 		interrupt: ping,
 
 		/** Retires member `name`: it leaves the roster, messages cannot name it, and nothing wakes it again; throws when the log write fails. */
@@ -754,11 +754,13 @@ export function createTeam(pi: ExtensionAPI, host: TeamHost) {
 		/**
 		 * Once a member's run is over, routes again the direct messages its branch does not hold:
 		 * one from a sender that can wake it starts its next run; the others wait, and their senders and the main agent are told.
+		 * `skip` excludes messages re-exposed by moving the session branch: they are history and arrive at the next run start.
 		 */
-		afterRun(name: string) {
+		afterRun(name: string, skip?: number[]) {
 			// The main agent learned of a retired member's unread messages from its retirement.
 			if (retired.has(name)) return;
-			const left = unread(name);
+			const skipped = skip?.length ? new Set(skip) : undefined;
+			const left = skipped ? unread(name).filter((message) => !skipped.has(message.seq)) : unread(name);
 			if (!left.length) return;
 			// A member the main agent aborted stays stopped; only the main agent hears about its unread messages.
 			const locked = host.locked(name);
@@ -804,7 +806,7 @@ export function createTeam(pi: ExtensionAPI, host: TeamHost) {
 					const count = await wait(name, seen, ms, signal);
 					const mark = String(request.mark ?? "");
 					if (count) return { ok: true, text: `${count} team message(s) for you follow this result.${host.footer(name, mark)}` };
-					if (host.interrupted(name)) return { ok: true, text: "Returned early: the main agent stops, compacts, or switches your run once this tool call ends." };
+					if (host.interrupted(name)) return { ok: true, text: "Returned early: the main agent stops, compacts, switches, or rewinds your run once this tool call ends." };
 					return { ok: true, text: `No team messages for you within ${ms}ms.${host.footer(name, mark, true)}${host.idleHint(name)}` };
 				}
 				if (request.op === "team" && request.action !== "wait") return { ok: true, ...act(name, request, String(request.mark ?? "")) };

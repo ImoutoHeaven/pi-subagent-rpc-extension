@@ -67,6 +67,18 @@ const seenMarks = (p, from = 0) =>
 const ROLE = "test member";
 // Messages end with a blank line that separates them; assertions compare the text before it.
 const trimmed = (m) => m && { ...m, content: m.content.trimEnd() };
+/** Member `name`'s final result through parent `p`, from status, or from its subagent-result message after event index `from` once another call delivered it. */
+const waitDone = async (p, name, from) => {
+	for (let i = 0; i < 10; i++) {
+		const s = (await p.call({ action: "status", name, waitMs: 30_000 })).text;
+		if (!s.startsWith("[running]") && !s.startsWith("[compacting]")) {
+			if (!s.includes("Its result was sent to you as a subagent-result message.")) return s;
+			const note = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === name, from);
+			return trimmed(asMessage(note)).content;
+		}
+	}
+	throw new Error(`${name} did not finish`);
+};
 const CTX = String.raw`ctx [\d.]+[KM]?(?:\/[\d.]+[KM]? \d+%)?`;
 /** `value` without the context use in recipient states and roster lines, and without Team footers, for assertions about other things. */
 const plain = (value) =>
@@ -547,9 +559,12 @@ await step("a session without a session file hires members", async () => {
 });
 
 const busyExtension = join(WORK_DIR, "busy-extension.ts");
+const preflightReady = join(WORK_DIR, "preflight-ready");
+const preflightRelease = join(WORK_DIR, "preflight-release");
 fs.writeFileSync(
 	busyExtension,
-	`export default function (pi) {
+	`import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
 	// Loaded after the subagent extension, so compaction stays busy after that extension's handler ran.
 	pi.on("session_compact", () => new Promise((done) => setTimeout(done, 1000)));
 	pi.registerCommand("tree-now", { handler: async (_args, ctx) => {
@@ -573,8 +588,12 @@ fs.writeFileSync(
 		pi.sendMessage(JSON.parse(args), { triggerTurn: false });
 		ctx.ui.notify("delivered", "info");
 	} });
-	// Holds this prompt's start after the subagent extension's handler ran.
-	pi.on("before_agent_start", (event) => (event.prompt === "SAY preflight" ? new Promise((done) => setTimeout(done, 6000)) : undefined));
+	// Holds this prompt's start after the subagent extension's handler ran until released.
+	pi.on("before_agent_start", async (event) => {
+		if (event.prompt !== "SAY preflight") return;
+		writeFileSync(${JSON.stringify(preflightReady)}, "");
+		while (!existsSync(${JSON.stringify(preflightRelease)})) await new Promise((done) => setTimeout(done, 20));
+	});
 }
 `,
 );
@@ -2517,7 +2536,7 @@ await step("rewind to a user message drops that message; wake false writes messa
 	await teamCall({ action: "send", to: "rewuser", body: "SAY wakeup" });
 	assert.match(await report("rewuser", mark), /wakeup$/);
 	const seen = requestsBy("rewuser").at(-1).messages.map(rawText).join("\n");
-	assert.ok(seen.includes(`[team] main rewound your session to entry ${u1}; what came after it stays on another branch of your session.\n\nThe main agent's message:\nSAY from notice`), seen);
+	assert.ok(seen.includes(`[team] main rewound your session to entry ${u1}; what came after it stays on another branch of your session. Files the dropped part changed in the working directory stay as they are.\n\nThe main agent's message:\nSAY from notice`), seen);
 	assert.ok(!seen.includes("dropped-user-turn"), "dropped user message remained");
 
 	// Rewinding to a custom_message (the first move notice) sets leaf to its parent (s1), dropping the old move notice from the active branch.
@@ -2552,7 +2571,7 @@ await step("rewind to a user message drops that message; wake false writes messa
 	assert.match(rootAfter, /\n@   [0-9a-f]+ custom:team-message: \[team\] main rewound your session to entry rootu001/);
 });
 
-await step("rewind on a running member requires when now; with when now it stops and rewinds; abandoned-branch DMs arrive on next run; Esc cancels without rewinding", async () => {
+await step("rewind with when now stops a running member and rewinds; abandoned-branch DMs arrive on next run; Esc cancels without rewinding", async () => {
 	await run({ name: "rewrun", args: ["-e", slowExit], message: "SAY step one" });
 	const tree1 = (await team.call({ action: "tree", name: "rewrun" })).text;
 	const a1 = tree1.match(/^[*@] ([0-9a-f]+) assistant: step one$/m)?.[1] ?? assert.fail(tree1);
@@ -2566,10 +2585,6 @@ await step("rewind on a running member requires when now; with when now it stops
 	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
 	await teamCall({ action: "send", to: "rewrun", body: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done` });
 	await until(() => fs.existsSync(ready));
-
-	const refused = await team.call({ action: "rewind", name: "rewrun", at: a1 });
-	assert.ok(refused.isError, refused.text);
-	assert.match(refused.text, /^rewrun is running; rewind with when: now stops it first$/);
 
 	const beforeStop = requestsBy("rewrun").length;
 	const stoppedRewind = await team.call({ action: "rewind", name: "rewrun", at: a1, when: "now" });
@@ -2721,13 +2736,13 @@ await step("fork with run from copies a stopped or retired member up to at witho
 	assert.equal(childReq.reasoning_effort, "high");
 	assert.ok(childReq.messages.some((m) => m.role === "tool" && rawText(m).trim() === WORK_DIR), "cwd was not inherited");
 
-	// Busy member cannot be forked; retired member can be forked.
+	// Running member can be forked live; retired member can be forked.
 	const release = await heldTool("forkbusy");
 	try {
-		const refused = await run({ name: "forknope", from: "forkbusy", message: "SAY nope" });
-		assert.ok(refused.isError, refused.text);
-		assert.match(refused.text, /^forkbusy is running; fork from it once it has stopped$/);
-		assert.doesNotMatch((await teamCall({ action: "members" })).text, /forknope/);
+		const live = await run({ name: "forklive", from: "forkbusy", message: "SAY live ok" });
+		assert.ok(!live.isError, live.text);
+		assert.match(live.text, /\n\nlive ok(\n|$)/);
+		assert.match((await team.call({ action: "status", name: "forkbusy", waitMs: 0 })).text, /^\[running\] subagent forkbusy /);
 	} finally {
 		release();
 	}
@@ -2792,7 +2807,7 @@ await step("concurrent abort or mutating call while rewind or fork is in flight 
 	const abrRes1 = ends1.find((e) => e.toolCallId.endsWith("_1"));
 	assert.ok(!rewRes1.isError, rewRes1.result.content[0].text);
 	assert.ok(abrRes1.isError, "abort should be refused while rewind is in flight");
-	assert.match(abrRes1.result.content[0].text, /^rewrace is being rewound or forked; try again once that call returns$/);
+	assert.match(abrRes1.result.content[0].text, /^rewrace is rewinding; try again once that call returns$/);
 	assert.match(await finished("rewrace"), /after race$/);
 	assert.match((await teamCall({ action: "members" })).text, /\n- rewrace:/);
 
@@ -2832,7 +2847,7 @@ await step("concurrent abort or mutating call while rewind or fork is in flight 
 	assert.ok(!forkRes3.isError, forkRes3.result.content[0].text);
 	assert.match(forkRes3.result.content[0].text, /forked ok$/);
 	assert.ok(abrRes3.isError, "abort should be refused while fork is in flight");
-	assert.match(abrRes3.result.content[0].text, /^forkslow is being rewound or forked; try again once that call returns$/);
+	assert.match(abrRes3.result.content[0].text, /^forkslow is forking; try again once that call returns$/);
 	assert.match((await teamCall({ action: "members" })).text, /\n- forkslow:/);
 
 	// 4. PAR [run new member, abort retire:true when:now]: launch is atomic with hire/register so the retired member makes no model request.
@@ -3229,23 +3244,50 @@ await step("of many team messages a branch lacks, the latest ten arrive in full 
 });
 
 await step("a result arriving while a prompt's run is starting and its board digest each arrive once", async () => {
-	const pre = startParent(["--session-dir", treeSessions, ...treeArgs]);
+	const whiskeyPosted = join(WORK_DIR, "whiskey-posted");
+	const whiskeyGate = join(WORK_DIR, "whiskey-gate-extension.ts");
+	fs.writeFileSync(
+		whiskeyGate,
+		`import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("tool_execution_end", async (event) => {
+		if (event.toolName !== "team") return;
+		writeFileSync(${JSON.stringify(whiskeyPosted)}, "");
+		while (!existsSync(${JSON.stringify(preflightReady)})) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	fs.rmSync(whiskeyPosted, { force: true });
+	fs.rmSync(preflightReady, { force: true });
+	fs.rmSync(preflightRelease, { force: true });
+	const pre = startParent(["--session-dir", join(WORK_DIR, "preflight-sessions"), ...treeArgs]);
 	current = pre;
 	try {
-		await pre.call({ action: "run", name: "whiskey", message: TEAMS([{ action: "send", title: "whiskey news", body: "whiskey news" }, { action: "wait", ms: 2000 }]), waitMs: 0 });
-		// The post is on the board once whiskey asks the model again.
-		await until(() => requestsBy("whiskey").length >= 2);
 		const from = pre.events.length;
+		await pre.call({
+			action: "run",
+			name: "whiskey",
+			args: ["-e", whiskeyGate],
+			message: `TEAM ${JSON.stringify({ action: "send", title: "whiskey news", body: "whiskey news" })}`,
+			waitMs: 0,
+		});
+		await until(() => fs.existsSync(whiskeyPosted));
 		pre.prompt("SAY preflight");
+		await until(() => fs.existsSync(preflightReady));
+		await pre.waitEvent((e) => e.type === "extension_ui_request" && e.message === "subagent whiskey: result waiting for the main agent", from);
+		fs.writeFileSync(preflightRelease, "");
 		await resultArrives(pre, from);
 		const answered = await pre.waitEvent((e) => e.type === "message_end" && e.message.role === "assistant" && text(e.message) === "preflight", from);
 		const settled = await pre.waitEvent((e) => e.type === "agent_settled", pre.events.indexOf(answered));
 		assert.equal(settled.aborted, false);
-		await sleep(1000);
+		await until(() => childPids(pre.child.pid).length === 0);
 		const { entries } = (await pre.request({ type: "get_entries" })).data;
 		assert.equal(entries.filter((e) => e.customType === "subagent-result" && e.details?.id === "whiskey").length, 1);
 		assert.equal(entries.filter((e) => e.customType === "team-notice" && e.content.includes("whiskey news")).length, 1);
 	} finally {
+		fs.writeFileSync(preflightReady, "");
+		fs.writeFileSync(preflightRelease, "");
 		await pre.close();
 	}
 });
@@ -3299,6 +3341,1148 @@ await step("a result or team message in a batch another extension drops at the m
 		assert.ok(seen.some((body) => body.messages.some((m) => m.role === "user" && /^\[settled\] subagent romeo[\s\S]*\nrepro$/.test(text(m)))), "the result did not reach the model");
 		assert.ok(seen.some((body) => body.messages.some((m) => isTeam(m) && text(m).endsWith("\ndropped note"))), "the team message did not reach the model");
 	} finally {
+		await p.close();
+	}
+});
+
+await step("switch or compact with when now blocks concurrent abort retire in both orders and never launches a retired member", async () => {
+	const ready = join(WORK_DIR, "t1-rewhold-ready");
+	const release = join(WORK_DIR, "t1-rewhold-release");
+	const gateAbortExt = join(WORK_DIR, "t1-gate-abort-extension.ts");
+	fs.writeFileSync(
+		gateAbortExt,
+		`import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.registerTool({
+		name: "after_ready_abort",
+		label: "AfterReadyAbort",
+		description: "Waits for ready file, calls subagent abort, then writes release file.",
+		parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			while (!existsSync(${JSON.stringify(ready)})) await new Promise((done) => setTimeout(done, 20));
+			try {
+				const outcome = await ctx.executeTool("subagent", { action: "abort", name: params.name, retire: true });
+				if (outcome.isError) throw new Error(outcome.result.content.map((c) => c.text).join(""));
+				return outcome.result;
+			} finally {
+				writeFileSync(${JSON.stringify(release)}, "");
+			}
+		},
+	});
+}
+`,
+	);
+	const p = startParent(["--session-dir", join(WORK_DIR, "t1-control-sessions"), "-e", gateAbortExt]);
+	current = p;
+	try {
+		// 1a. PAR [switch when:now + message, abort retire:true when:now, status, tree]
+		await p.call({ action: "run", name: "swone", args: ["-e", slowExit], message: "HANG", waitMs: 0 });
+		await until(() => requestsBy("swone").length === 1);
+		const from1 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "switch", name: "swone", model: "fake/fake-keep", when: "now", message: "SAY switched ok", waitMs: 0 }],
+			["subagent", { action: "abort", name: "swone", retire: true, when: "now" }],
+			["subagent", { action: "status", name: "swone", waitMs: 0 }],
+			["subagent", { action: "tree", name: "swone" }],
+		])}`);
+		const ends1 = p.events.slice(from1).filter((e) => e.type === "tool_execution_end");
+		const swRes1 = ends1.find((e) => e.toolCallId.endsWith("_0"));
+		const abrRes1 = ends1.find((e) => e.toolCallId.endsWith("_1"));
+		const stRes1 = ends1.find((e) => e.toolCallId.endsWith("_2"));
+		const trRes1 = ends1.find((e) => e.toolCallId.endsWith("_3"));
+		assert.ok(!swRes1.isError, swRes1.result.content[0].text);
+		assert.ok(abrRes1.isError, abrRes1.result.content[0].text);
+		assert.match(abrRes1.result.content[0].text, /^swone is switching; try again once that call returns$/);
+		assert.ok(!stRes1.isError, stRes1.result.content[0].text);
+		assert.ok(!trRes1.isError, trRes1.result.content[0].text);
+		assert.match(await waitDone(p, "swone", from1), /switched ok$/);
+		assert.equal(requestsBy("swone").at(-1).model, "fake-keep");
+		assert.match((await p.call({ action: "members" }, "team")).text, /\n- swone:/);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// Rewind holds control across its result wait (after launch) until the rewind call returns.
+		const swTree = (await p.call({ action: "tree", name: "swone" })).text;
+		const swAt = swTree.match(/^[*@] ([0-9a-f]+) assistant: switched ok$/m)?.[1] ?? assert.fail(swTree);
+		const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+		const fromRewHold = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "rewind", name: "swone", at: swAt, message: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done`, waitMs: 30_000 }],
+			["after_ready_abort", { name: "swone" }],
+		])}`);
+		const endsRewHold = p.events.slice(fromRewHold).filter((e) => e.type === "tool_execution_end");
+		const rewHold0 = endsRewHold.find((e) => e.toolCallId.endsWith("_0"));
+		const rewHold1 = endsRewHold.find((e) => e.toolCallId.endsWith("_1"));
+		assert.ok(!rewHold0.isError, rewHold0.result.content[0].text);
+		assert.match(rewHold0.result.content[0].text, new RegExp(`^swone rewound to entry ${swAt} \\(leaf ${swAt}\\)\\.\\n\\n\\[settled\\] subagent swone .*\\n\\nack$`, "s"));
+		assert.ok(rewHold1.isError, rewHold1.result.content[0].text);
+		assert.match(rewHold1.result.content[0].text, /^swone is rewinding; try again once that call returns$/);
+		assert.match((await p.call({ action: "members" }, "team")).text, /\n- swone:/);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 1b. PAR [abort retire:true when:now, switch when:now + message]
+		await p.call({ action: "run", name: "swtwo", args: ["-e", slowExit], message: "HANG", waitMs: 0 });
+		await until(() => requestsBy("swtwo").length === 1);
+		const from2 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "abort", name: "swtwo", retire: true, when: "now" }],
+			["subagent", { action: "switch", name: "swtwo", model: "fake/fake-keep", when: "now", message: "SAY never switch", waitMs: 0 }],
+		])}`);
+		const ends2 = p.events.slice(from2).filter((e) => e.type === "tool_execution_end");
+		const abrRes2 = ends2.find((e) => e.toolCallId.endsWith("_0"));
+		const swRes2 = ends2.find((e) => e.toolCallId.endsWith("_1"));
+		assert.ok(!abrRes2.isError, abrRes2.result.content[0].text);
+		assert.ok(swRes2.isError, swRes2.result.content[0].text);
+		assert.match(swRes2.result.content[0].text, /^swtwo is retired$/);
+		await until(() => childPids(p.child.pid).length === 0);
+		assert.equal(requestsBy("swtwo").length, 1, "retired member made a model request");
+		assert.doesNotMatch((await p.call({ action: "members" }, "team")).text, /\n- swtwo:/);
+		assert.match((await p.call({ action: "status", name: "swtwo", waitMs: 0 })).text, /^\[aborted\] subagent swtwo /);
+
+		// 2a. PAR [compact when:now + message, abort retire:true when:now]
+		await p.call({ action: "run", name: "cmpone", model: "fake/fake-keep", args: ["-e", slowExit, "-e", compactor], message: "SAY base" });
+		await p.call({ action: "send", to: "cmpone", body: "HANG" }, "team");
+		await until(() => requestsBy("cmpone").length === 2);
+		const from3 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "compact", name: "cmpone", when: "now", message: "SAY compacted ok", waitMs: 0 }],
+			["subagent", { action: "abort", name: "cmpone", retire: true, when: "now" }],
+		])}`);
+		const ends3 = p.events.slice(from3).filter((e) => e.type === "tool_execution_end");
+		const cmpRes3 = ends3.find((e) => e.toolCallId.endsWith("_0"));
+		const abrRes3 = ends3.find((e) => e.toolCallId.endsWith("_1"));
+		assert.ok(!cmpRes3.isError, cmpRes3.result.content[0].text);
+		assert.ok(abrRes3.isError, abrRes3.result.content[0].text);
+		assert.match(abrRes3.result.content[0].text, /^cmpone is compacting; try again once that call returns$/);
+		assert.match(await waitDone(p, "cmpone", from3), /compacted ok$/);
+		assert.match((await p.call({ action: "members" }, "team")).text, /\n- cmpone:/);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 2b. PAR [abort retire:true when:now, compact when:now + message]
+		await p.call({ action: "run", name: "cmptwo", model: "fake/fake-keep", args: ["-e", slowExit, "-e", compactor], message: "SAY base" });
+		await p.call({ action: "send", to: "cmptwo", body: "HANG" }, "team");
+		await until(() => requestsBy("cmptwo").length === 2);
+		const from4 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "abort", name: "cmptwo", retire: true, when: "now" }],
+			["subagent", { action: "compact", name: "cmptwo", when: "now", message: "SAY never compact", waitMs: 0 }],
+		])}`);
+		const ends4 = p.events.slice(from4).filter((e) => e.type === "tool_execution_end");
+		const abrRes4 = ends4.find((e) => e.toolCallId.endsWith("_0"));
+		const cmpRes4 = ends4.find((e) => e.toolCallId.endsWith("_1"));
+		assert.ok(!abrRes4.isError, abrRes4.result.content[0].text);
+		assert.ok(cmpRes4.isError, cmpRes4.result.content[0].text);
+		assert.match(cmpRes4.result.content[0].text, /^cmptwo is retired$/);
+		await until(() => childPids(p.child.pid).length === 0);
+		assert.equal(requestsBy("cmptwo").length, 2, "retired member made a model request");
+		assert.doesNotMatch((await p.call({ action: "members" }, "team")).text, /\n- cmptwo:/);
+		assert.match((await p.call({ action: "status", name: "cmptwo", waitMs: 0 })).text, /^\[aborted\] subagent cmptwo /);
+	} finally {
+		fs.writeFileSync(release, "");
+		await p.close();
+	}
+});
+
+await step("DM arriving during rewind when now wakes the member after rewind; stopped rewind re-exposing an old DM does not wake it", async () => {
+	const p = startParent(["--session-dir", join(WORK_DIR, "t1-rewind-dm-sessions")]);
+	current = p;
+	try {
+		await p.call({ action: "run", name: "rewdm", args: ["-e", slowExit], message: "SAY base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const tree = (await p.call({ action: "tree", name: "rewdm" })).text;
+		const a1 = tree.match(/^[*@] ([0-9a-f]+) assistant: base$/m)?.[1] ?? assert.fail(tree);
+		await p.call({ action: "send", to: "rewdm", body: "HANG" }, "team");
+		await until(() => requestsBy("rewdm").length === 2);
+		const before = requestsBy("rewdm").length;
+		const from = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "rewind", name: "rewdm", at: a1, when: "now" }],
+			["team", { action: "send", to: "rewdm", body: "SAY queued-during-rewind" }],
+		])}`);
+		const ends = p.events.slice(from).filter((e) => e.type === "tool_execution_end");
+		const rewEnd = ends.find((e) => e.toolName === "subagent");
+		const sendEnd = ends.find((e) => e.toolName === "team");
+		assert.ok(!rewEnd.isError, rewEnd.result.content[0].text);
+		assert.ok(!sendEnd.isError, sendEnd.result.content[0].text);
+		assert.match(plain(sendEnd.result.content[0].text), /\(running\)\.$/);
+		await until(() => requestsBy("rewdm").length > before);
+		const nextReq = requestsBy("rewdm").at(-1);
+		assert.equal(requestsBy("rewdm").length, before + 1);
+		assert.ok(nextReq.messages.some((m) => rawText(m).includes("SAY queued-during-rewind")), "woken request lacks DM");
+		assert.ok(nextReq.messages.some((m) => rawText(m).includes(`[team] main rewound your session to entry ${a1}`)), "woken request lacks rewind notice");
+		await p.call({ action: "status", name: "rewdm", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// Stopped member rewind that re-exposes an old DM must not start a run by itself.
+		await p.call({ action: "run", name: "rewold", message: "SAY turn one" });
+		const t1 = (await p.call({ action: "tree", name: "rewold" })).text;
+		const oldAt = t1.match(/^[*@] ([0-9a-f]+) assistant: turn one$/m)?.[1] ?? assert.fail(t1);
+		await p.call({ action: "send", to: "rewold", body: "SAY old-branch-dm" }, "team");
+		await until(() => requestsBy("rewold").length === 2);
+		await p.call({ action: "status", name: "rewold", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+		const beforeStoppedRewind = requestsBy("rewold").length;
+		const rew = await p.call({ action: "rewind", name: "rewold", at: oldAt });
+		assert.ok(!rew.isError, rew.text);
+		assert.match((await p.call({ action: "status", name: "rewold", waitMs: 0 })).text, /^\[settled\] subagent rewold /);
+		assert.equal(childPids(p.child.pid).length, 0, "rewind of stopped member spawned a child");
+		assert.equal(requestsBy("rewold").length, beforeStoppedRewind, "rewind of stopped member woke it on old DM");
+		const woke = await p.call({ action: "send", to: "rewold", body: "SAY wake-after-old" }, "team");
+		assert.match(plain(woke.text), /\(woken\)\.$/);
+		await until(() => requestsBy("rewold").length > beforeStoppedRewind);
+		const seen = requestsBy("rewold").at(-1).messages.map(rawText).join("\n");
+		assert.ok(seen.includes("SAY old-branch-dm") && seen.includes("SAY wake-after-old"), seen);
+	} finally {
+		await p.close();
+	}
+});
+
+await step("rewind validates at before stopping a running member and preserves the stopped run report when post-stop work fails", async () => {
+	const p = startParent(["--session-dir", join(WORK_DIR, "t1-rewind-valid-sessions")]);
+	current = p;
+	const ready = join(WORK_DIR, "t1-badat-ready");
+	const release = join(WORK_DIR, "t1-badat-release");
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	try {
+		await p.call({ action: "run", name: "badat", message: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done`, waitMs: 0 });
+		await until(() => fs.existsSync(ready));
+		const mark = p.events.length;
+		const bad = await p.call({ action: "rewind", name: "badat", at: "deadbeef", when: "now" });
+		assert.ok(bad.isError, bad.text);
+		assert.match(bad.text, /^entry deadbeef is not in badat's session; see subagent tree$/);
+		const status = await p.call({ action: "status", name: "badat", waitMs: 0 });
+		assert.match(status.text, /^\[running\] subagent badat /);
+		assert.doesNotMatch(status.text, /Its result was returned to you earlier/);
+		assert.ok(!p.messages(mark).some((m) => m.customType === "subagent-result" && m.details?.id === "badat"));
+		fs.writeFileSync(release, "");
+		const settled = await p.call({ action: "status", name: "badat", waitMs: 30_000 });
+		assert.match(settled.text, /^\[settled\] subagent badat /);
+
+		// Failure after stopNow removes session file during shutdown: thrown error ends with stopped report and records team-seen.
+		const vanishTrigger = join(WORK_DIR, "t1-vanish-trigger");
+		const vanishExt = join(WORK_DIR, "t1-vanish-extension.ts");
+		fs.writeFileSync(
+			vanishExt,
+			`import { existsSync, rmSync } from "node:fs";
+export default function (pi) {
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (!existsSync(${JSON.stringify(vanishTrigger)})) return;
+		const file = ctx.sessionManager.getSessionFile();
+		if (file) rmSync(file, { force: true });
+	});
+}
+`,
+		);
+		await p.call({ action: "run", name: "vanish", args: ["-e", vanishExt], message: "SAY base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const vTree = (await p.call({ action: "tree", name: "vanish" })).text;
+		const va1 = vTree.match(/^[*@] ([0-9a-f]+) assistant: base$/m)?.[1] ?? assert.fail(vTree);
+		await p.call({ action: "send", to: "vanish", body: "HANG" }, "team");
+		await until(() => requestsBy("vanish").length === 2);
+		fs.writeFileSync(vanishTrigger, "");
+		const seenFrom = p.events.length;
+		const failedRew = await p.call({ action: "rewind", name: "vanish", at: va1, when: "now" });
+		assert.ok(failedRew.isError, failedRew.text);
+		assert.match(failedRew.text, /^vanish has no session yet\n\n\[aborted\] subagent vanish /);
+		assert.ok(seenMarks(p, seenFrom).some((d) => d.id === "vanish" && typeof d.run === "number"), "team-seen missing stopped run key");
+		const afterFail = await p.call({ action: "status", name: "vanish", waitMs: 0 });
+		assert.match(afterFail.text, /^\[aborted\] subagent vanish [^\n]*\n\nIts result was returned to you earlier\./);
+	} finally {
+		fs.writeFileSync(release, "");
+		await p.close();
+	}
+});
+
+await step("aborting main during tree cancels tree immediately while leaving the member running", async () => {
+	const p = startParent(["--session-dir", join(WORK_DIR, "t1-tree-cancel-sessions")]);
+	current = p;
+	const ready = join(WORK_DIR, "t1-treewait-ready");
+	const release = join(WORK_DIR, "t1-treewait-release");
+	const gateExt = join(WORK_DIR, "t1-treewait-extension.ts");
+	fs.writeFileSync(
+		gateExt,
+		`import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.sessionManager.getSessionId() !== "treewait") return;
+		writeFileSync(${JSON.stringify(ready)}, "ready");
+		while (!existsSync(${JSON.stringify(release)})) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	try {
+		await p.call({ action: "run", name: "treewait", args: ["-e", gateExt], message: "SAY gate opened", waitMs: 0 });
+		await until(() => fs.existsSync(ready));
+		const from = p.events.length;
+		p.prompt('CALL {"action":"tree","name":"treewait"}');
+		await p.waitEvent((e) => e.type === "tool_execution_start" && e.toolName === "subagent", from);
+		p.send({ type: "abort" });
+		const end = await p.waitEvent((e) => e.type === "tool_execution_end" && e.toolName === "subagent", from, 5000);
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(end), 5000);
+		assert.equal(fs.existsSync(release), false, "tree waited for release");
+		assert.equal(end.isError, true);
+		assert.equal(end.result.content[0].text, "cancelled");
+		fs.writeFileSync(release, "go");
+		const settled = await p.call({ action: "status", name: "treewait", waitMs: 30_000 });
+		assert.match(settled.text, /^\[settled\] subagent treewait [^\n]*\n\ngate opened$/);
+		assert.equal(requestsBy("treewait").length, 1);
+	} finally {
+		fs.writeFileSync(release, "go");
+		await p.close();
+	}
+});
+
+await step("queued switch, abort, or compact applies at settle continuation; no-message settle leaves queued controls to the run end", async () => {
+	const gateDir = join(WORK_DIR, "t2-settle-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const settleGate = join(WORK_DIR, "t2-settle-gate-extension.ts");
+	fs.writeFileSync(
+		settleGate,
+		`import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	let armed = true;
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (!armed || event.outcome !== "completed") return;
+		armed = false;
+		const id = ctx.sessionManager.getSessionId();
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.ready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.release\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const extPath = fileURLToPath(new URL("..", import.meta.url));
+	const gateArgs = ["--no-extensions", "-e", settleGate, "-e", extPath];
+	const p = startParent(["--session-dir", join(WORK_DIR, "t2-settle-sessions")]);
+	current = p;
+	try {
+		// 1. Queued switch + DM before a no-tool settle -> second request uses the new model.
+		const swFrom = p.events.length;
+		await p.call({ action: "run", name: "swsettle", args: gateArgs, message: "SAY first", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "swsettle.ready")));
+		await p.call({ action: "switch", name: "swsettle", model: "fake/fake-keep" });
+		await p.call({ action: "send", to: "swsettle", body: "SAY continued-on-keep" }, "team");
+		fs.writeFileSync(join(gateDir, "swsettle.release"), "");
+		assert.match(await waitDone(p, "swsettle", swFrom), /^\[settled\] subagent swsettle · fake\/fake-keep:off · 2 turns [^\n]*\n\nnotified$/);
+		assert.deepEqual(requestsBy("swsettle").map((b) => b.model), ["fake-model", "fake-keep"]);
+		assert.ok(requestsBy("swsettle").at(-1).messages.some((m) => rawText(m).includes("SAY continued-on-keep")));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 2. Queued abort next + board mention before a no-tool settle -> one model request and an aborted result.
+		const abFrom = p.events.length;
+		await p.call({ action: "run", name: "absettle", args: gateArgs, message: "SAY first", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "absettle.ready")));
+		await p.call({ action: "abort", name: "absettle", retire: false, when: "next" });
+		await p.call({ action: "send", title: "while settling", body: "SAY mentioned", mentions: ["absettle"] }, "team");
+		fs.writeFileSync(join(gateDir, "absettle.release"), "");
+		const abResult = await waitDone(p, "absettle", abFrom);
+		assert.match(abResult, /^\[aborted\] subagent absettle [^\n]* · by main · only your direct message wakes it\n\nfirst$/);
+		assert.equal(requestsBy("absettle").length, 1);
+		await until(() => childPids(p.child.pid).length === 0);
+		// Mention stayed unread and arrives on the next run.
+		const abWakeFrom = p.events.length;
+		await p.call({ action: "send", to: "absettle", body: "SAY after-abort" }, "team");
+		assert.match(await waitDone(p, "absettle", abWakeFrom), /after-abort$/);
+		assert.ok(requestsBy("absettle").at(-1).messages.some((m) => rawText(m).includes("SAY mentioned")));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 3. Queued compact + DM before a no-tool settle -> compacts and continues on message + DM.
+		const cmpFrom = p.events.length;
+		await p.call({ action: "run", name: "cmpsettle", model: "fake/fake-keep", args: [...gateArgs, "-e", compactor], message: "SAY first", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "cmpsettle.ready")));
+		await p.call({ action: "compact", name: "cmpsettle", instructions: "keep settle", message: "SAY after-compact" });
+		await p.call({ action: "send", to: "cmpsettle", body: "SAY dm-at-settle" }, "team");
+		fs.writeFileSync(join(gateDir, "cmpsettle.release"), "");
+		const cmpResult = await waitDone(p, "cmpsettle", cmpFrom);
+		assert.match(cmpResult, /^\[settled\] subagent cmpsettle [^\n]* · compacted [\d.]+K?→[\d.]+K? \(manual\)\n\nafter-compact$/);
+		const cmpSeen = requestsBy("cmpsettle").at(-1).messages.map(rawText).join("\n");
+		assert.ok(cmpSeen.includes("fixed summary: keep settle") && cmpSeen.includes("SAY dm-at-settle"), cmpSeen);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 4. No-message settle leaves queued abort to run end (settled normally).
+		const noopFrom = p.events.length;
+		await p.call({ action: "run", name: "noopsettle", args: gateArgs, message: "SAY only-one", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "noopsettle.ready")));
+		await p.call({ action: "abort", name: "noopsettle", retire: false, when: "next" });
+		await p.call({ action: "send", title: "unmentioned", body: "not for noopsettle" }, "team");
+		fs.writeFileSync(join(gateDir, "noopsettle.release"), "");
+		const noopResult = await waitDone(p, "noopsettle", noopFrom);
+		assert.match(noopResult, /^\[settled\] subagent noopsettle [^\n]*\n\nonly-one$/);
+		assert.equal(requestsBy("noopsettle").length, 1);
+	} finally {
+		for (const name of ["swsettle", "absettle", "cmpsettle", "noopsettle"]) fs.writeFileSync(join(gateDir, `${name}.release`), "");
+		await p.close();
+	}
+});
+
+await step("an abort or switch accepted while a safe point's switch or compaction is applied takes effect before the next model request; compact fails until the run resumes", async () => {
+	const gateDir = join(WORK_DIR, "safe-point-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const gateExt = join(gateDir, "gates.ts");
+	fs.writeFileSync(
+		gateExt,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const hold = async (id, kind) => {
+	const arm = join(${JSON.stringify(gateDir)}, \`\${id}.\${kind}-arm\`);
+	if (!existsSync(arm)) return false;
+	unlinkSync(arm);
+	writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.\${kind}-ready\`), "");
+	while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.\${kind}-release\`))) await new Promise((done) => setTimeout(done, 20));
+	return true;
+};
+export default function (pi) {
+	pi.on("model_select", async (_event, ctx) => {
+		await hold(ctx.sessionManager.getSessionId(), "model");
+	});
+	pi.on("session_before_compact", async (event, ctx) => {
+		if (!(await hold(ctx.sessionManager.getSessionId(), "compact"))) return;
+		return { compaction: { summary: "gated", firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
+	});
+}
+`,
+	);
+	const p = startParent(["--session-dir", join(WORK_DIR, "safe-point-sessions")]);
+	current = p;
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	const gate = (name, what) => join(gateDir, `${name}.${what}`);
+	/** Starts member `name` held in a tool call; releasing it reaches the safe point, where the gate `kind` then holds. */
+	const held = async (name, model, kind) => {
+		await p.call({ action: "run", name, model, args: ["-e", gateExt], message: `BASH : > ${q(gate(name, "ready"))}; while [ ! -f ${q(gate(name, "release"))} ]; do sleep 0.05; done`, waitMs: 0 });
+		await until(() => fs.existsSync(gate(name, "ready")));
+		// Armed only now, since Pi also selects the model as the member starts.
+		fs.writeFileSync(gate(name, `${kind}-arm`), "");
+	};
+	const names = ["swstop", "cmpstop", "cmpswitch"];
+	try {
+		// 1. Abort accepted while the safe point applies a switch -> the run stops there.
+		const swFrom = p.events.length;
+		await held("swstop", "fake/fake-model", "model");
+		await p.call({ action: "switch", name: "swstop", model: "fake/fake-keep" });
+		fs.writeFileSync(gate("swstop", "release"), "");
+		await until(() => fs.existsSync(gate("swstop", "model-ready")));
+		const swRequests = requestsBy("swstop").length;
+		await p.call({ action: "abort", name: "swstop", retire: false, when: "next" });
+		fs.writeFileSync(gate("swstop", "model-release"), "");
+		assert.match(await waitDone(p, "swstop", swFrom), /^\[aborted\] subagent swstop [^\n]* · by main/);
+		assert.equal(requestsBy("swstop").length, swRequests);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 2. Abort accepted while the safe point compacts -> the run ends without the resume request.
+		const cmpFrom = p.events.length;
+		await held("cmpstop", "fake/fake-keep", "compact");
+		await p.call({ action: "compact", name: "cmpstop" });
+		fs.writeFileSync(gate("cmpstop", "release"), "");
+		await until(() => fs.existsSync(gate("cmpstop", "compact-ready")));
+		const cmpRequests = requestsBy("cmpstop").length;
+		const during = await p.call({ action: "compact", name: "cmpstop" });
+		assert.ok(during.isError && during.text.includes("cmpstop is already compacting or has a compaction queued"), during.text);
+		await p.call({ action: "abort", name: "cmpstop", retire: false, when: "next" });
+		fs.writeFileSync(gate("cmpstop", "compact-release"), "");
+		assert.match(await waitDone(p, "cmpstop", cmpFrom), /^\[aborted\] subagent cmpstop [^\n]* · by main/);
+		assert.equal(requestsBy("cmpstop").length, cmpRequests);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 3. Switch accepted while the safe point compacts -> the resume request uses the new model; until then compact still fails.
+		const cswFrom = p.events.length;
+		await held("cmpswitch", "fake/fake-keep", "compact");
+		await p.call({ action: "compact", name: "cmpswitch" });
+		fs.writeFileSync(gate("cmpswitch", "release"), "");
+		await until(() => fs.existsSync(gate("cmpswitch", "compact-ready")));
+		await p.call({ action: "switch", name: "cmpswitch", model: "fake/fake-model" });
+		fs.writeFileSync(gate("cmpswitch", "model-arm"), "");
+		fs.writeFileSync(gate("cmpswitch", "compact-release"), "");
+		await until(() => fs.existsSync(gate("cmpswitch", "model-ready")));
+		const beforeResume = await p.call({ action: "compact", name: "cmpswitch" });
+		assert.ok(beforeResume.isError && beforeResume.text.includes("cmpswitch is already compacting or has a compaction queued"), beforeResume.text);
+		fs.writeFileSync(gate("cmpswitch", "model-release"), "");
+		assert.match(await waitDone(p, "cmpswitch", cswFrom), /^\[settled\] subagent cmpswitch /);
+		const resumed = requestsBy("cmpswitch").find((b) => b.messages.some((m) => rawText(m).includes("The main agent compacted your context")));
+		assert.equal(resumed?.model, "fake-model");
+	} finally {
+		for (const name of names) for (const what of ["release", "model-release", "compact-release"]) fs.writeFileSync(gate(name, what), "");
+		await p.close();
+	}
+});
+
+await step("fork inherits the source session's current model and thinking even when changed in-session, and leaves a pending switch with the source", async () => {
+	const p = startParent(["--session-dir", join(WORK_DIR, "t2-fork-settings-sessions")]);
+	current = p;
+	const swappedMarker = join(WORK_DIR, "t2-source-swapped");
+	const swapExt = join(WORK_DIR, "t2-source-model-extension.ts");
+	fs.writeFileSync(
+		swapExt,
+		`import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.sessionManager.getSessionId() !== "modelsrc" || existsSync(${JSON.stringify(swappedMarker)})) return;
+		writeFileSync(${JSON.stringify(swappedMarker)}, "");
+		const model = ctx.modelRegistry.find("fake", "fake-think");
+		if (!model || !(await pi.setModel(model))) throw new Error("fake-think not found");
+		pi.setThinkingLevel("high");
+	});
+}
+`,
+	);
+	try {
+		const src = await p.call({ action: "run", name: "modelsrc", model: "fake/fake-model:off", args: ["-e", swapExt], message: "SAY source ready" });
+		assert.ok(!src.isError, src.text);
+		await until(() => childPids(p.child.pid).length === 0);
+		assert.equal(requestsBy("modelsrc")[0].model, "fake-think");
+		assert.equal(requestsBy("modelsrc")[0].reasoning_effort, "high");
+
+		// A pending switch on the stopped source stays with the source.
+		const sw = await p.call({ action: "switch", name: "modelsrc", model: "fake/fake-model:off" });
+		assert.ok(!sw.isError, sw.text);
+
+		const dst = await p.call({ action: "run", name: "modeldst", from: "modelsrc", message: "SAY child ready" });
+		assert.ok(!dst.isError, dst.text);
+		assert.match(dst.text, /^\[settled\] subagent modeldst · fake\/fake-think:high /);
+		assert.equal(requestsBy("modeldst")[0].model, "fake-think");
+		assert.equal(requestsBy("modeldst")[0].reasoning_effort, "high");
+
+		// Source still runs on its pending switch when woken.
+		const beforeWake = requestsBy("modelsrc").length;
+		await p.call({ action: "send", to: "modelsrc", body: "SAY source after switch" }, "team");
+		await p.call({ action: "status", name: "modelsrc", waitMs: 30_000 });
+		assert.equal(requestsBy("modelsrc").length, beforeWake + 1);
+		assert.equal(requestsBy("modelsrc").at(-1).model, "fake-model");
+		assert.equal(requestsBy("modelsrc").at(-1).reasoning_effort, undefined);
+	} finally {
+		await p.close();
+	}
+});
+
+await step("queued rewind applies at tool boundary, settle continuation, self-settled exit, and error exit; DM wakes once; compacting still requires when now", async () => {
+	const gateDir = join(WORK_DIR, "t3-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const compactGate = join(WORK_DIR, "t3-compact-gate.ts");
+	fs.writeFileSync(
+		compactGate,
+		`import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("session_before_compact", async (event) => {
+		const m = event.customInstructions?.match(/^GATE (\\S+)$/);
+		if (!m) return;
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${m[1]}.cready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${m[1]}.crelease\`))) await new Promise((done) => setTimeout(done, 20));
+		return { compaction: { summary: "gated summary", firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
+	});
+}
+`,
+	);
+	const settleGate = join(WORK_DIR, "t3-settle-gate.ts");
+	fs.writeFileSync(
+		settleGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (event.outcome !== "completed") return;
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.sarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.sready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.srelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const startGate = join(WORK_DIR, "t3-start-gate.ts");
+	fs.writeFileSync(
+		startGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("before_agent_start", async (_event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.arm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.bready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.brelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const shutdownGate = join(WORK_DIR, "t3-shutdown-gate.ts");
+	fs.writeFileSync(
+		shutdownGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.xarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.xready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.xrelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const extPath = fileURLToPath(new URL("..", import.meta.url));
+	const p = startParent(["--session-dir", join(WORK_DIR, "t3-queued-sessions")]);
+	current = p;
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	try {
+		// 1. Compacting run and queued compaction both require when: now for rewind.
+		await p.call({ action: "run", name: "cmpq", model: "fake/fake-keep", args: ["-e", compactGate], message: "SAY base" });
+		const cmpTree = (await p.call({ action: "tree", name: "cmpq" })).text;
+		const cmpAt = cmpTree.match(/^[*@] ([0-9a-f]+) assistant: base$/m)?.[1] ?? assert.fail(cmpTree);
+		await p.call({ action: "compact", name: "cmpq", instructions: "GATE cmpq", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "cmpq.cready")));
+		const refComp = await p.call({ action: "rewind", name: "cmpq", at: cmpAt });
+		assert.ok(refComp.isError, refComp.text);
+		assert.match(refComp.text, /^cmpq is compacting; rewind with when: now stops it first$/);
+		fs.writeFileSync(join(gateDir, "cmpq.crelease"), "");
+		await p.call({ action: "status", name: "cmpq", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+
+		const readyQ = join(gateDir, "cmpq.ready");
+		const releaseQ = join(gateDir, "cmpq.release");
+		await p.call({ action: "send", to: "cmpq", body: `BASH : > ${q(readyQ)}; while [ ! -f ${q(releaseQ)} ]; do sleep 0.05; done` }, "team");
+		await until(() => fs.existsSync(readyQ));
+		await p.call({ action: "compact", name: "cmpq" });
+		const refQueuedComp = await p.call({ action: "rewind", name: "cmpq", at: cmpAt });
+		assert.ok(refQueuedComp.isError, refQueuedComp.text);
+		assert.match(refQueuedComp.text, /^cmpq already has a compaction queued; rewind with when: now stops it first$/);
+		fs.writeFileSync(releaseQ, "");
+		await waitDone(p, "cmpq", 0);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 2. Queued rewind at tool boundary + coexist with switch without message + wake with message.
+		await p.call({ action: "run", name: "rewtool", message: "SAY keep-part" });
+		await p.call({ action: "switch", name: "rewtool", model: "fake/fake-keep", message: "SAY drop-part-marker" });
+		const toolTree = (await p.call({ action: "tree", name: "rewtool" })).text;
+		const keepAt = toolTree.match(/^\* ([0-9a-f]+) assistant: keep-part$/m)?.[1] ?? assert.fail(toolTree);
+		const readyT = join(gateDir, "rewtool.ready");
+		const releaseT = join(gateDir, "rewtool.release");
+		const markT = p.events.length;
+		await p.call({ action: "switch", name: "rewtool", model: "fake/fake-model", message: `BASH : > ${q(readyT)}; while [ ! -f ${q(releaseT)} ]; do sleep 0.05; done`, waitMs: 0 });
+		await until(() => fs.existsSync(readyT));
+
+		const queuedT = await p.call({ action: "rewind", name: "rewtool", at: keepAt, message: "SAY resumed-after-rewind" });
+		assert.ok(!queuedT.isError, queuedT.text);
+		assert.match(queuedT.text, new RegExp(`^\\[running\\] subagent rewtool [^\\n]* · rewinds to entry ${keepAt} at its next safe point\\n\\nIt rewinds to entry ${keepAt} at its next safe point, [^\\n]*; its result arrives then\\.`));
+		assert.match((await p.call({ action: "status", name: "rewtool", waitMs: 0 })).text, new RegExp(` · rewinds to entry ${keepAt} at its next safe point\\n`));
+
+		// Second rewind, compact, and switch with message fail; switch without message is allowed.
+		for (const bad of [
+			{ action: "rewind", name: "rewtool", at: keepAt },
+			{ action: "rewind", name: "rewtool", at: keepAt, when: "now" },
+			{ action: "compact", name: "rewtool" },
+			{ action: "switch", name: "rewtool", model: "fake/fake-keep", message: "SAY nope", when: "now" },
+		]) {
+			const r = await p.call(bad);
+			assert.ok(r.isError, r.text);
+			assert.match(r.text, /^rewtool already has a rewind queued$/);
+		}
+		const swCoexist = await p.call({ action: "switch", name: "rewtool", model: "fake/fake-keep" });
+		assert.ok(!swCoexist.isError, swCoexist.text);
+
+		fs.writeFileSync(releaseT, "");
+		const abortedNote = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewtool" && asMessage(e).details?.status === "aborted", markT);
+		assert.match(trimmed(asMessage(abortedNote)).content, /^\[aborted\] subagent rewtool [^\n]* · by main/);
+		const rewNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "rewtool" && asMessage(e).content.includes("rewound to entry"), markT);
+		assert.equal(trimmed(asMessage(rewNotice)).content, `[subagent] rewtool rewound to entry ${keepAt} (leaf ${keepAt}) at its safe point.`);
+		const resumedDone = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewtool" && asMessage(e).details?.status === "settled", p.events.indexOf(rewNotice));
+		assert.match(trimmed(asMessage(resumedDone)).content, /^\[settled\] subagent rewtool · fake\/fake-keep:off [^\n]*\n\nresumed-after-rewind$/);
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(resumedDone));
+		const rewSeen = requestsBy("rewtool").at(-1).messages.map(rawText).join("\n");
+		assert.ok(rewSeen.includes(`[team] main rewound your session to entry ${keepAt}; what came after it stays on another branch of your session. Files the dropped part changed in the working directory stay as they are.`), rewSeen);
+		assert.ok(rewSeen.includes("SAY resumed-after-rewind"));
+		assert.ok(!rewSeen.includes("drop-part-marker") && !rewSeen.includes("rewtool.ready"), "dropped tail remained in context");
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 3. Queued rewind at no-tool settle continuation (DM triggers settle continuation -> stopped at safe point without extra model call).
+		await p.call({ action: "run", name: "rewsettle", args: ["--no-extensions", "-e", settleGate, "-e", extPath], message: "SAY settle-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const stTree = (await p.call({ action: "tree", name: "rewsettle" })).text;
+		const stAt = stTree.match(/^[*@] ([0-9a-f]+) assistant: settle-base$/m)?.[1] ?? assert.fail(stTree);
+		await p.call({ action: "switch", name: "rewsettle", model: "fake/fake-keep", message: "SAY drop-settle-tail" });
+		await until(() => childPids(p.child.pid).length === 0);
+		// Second run triggers settleGate once; queue rewind and send DM so agent_before_settle pulls and stops.
+		const sFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "rewsettle.sarm"), "");
+		await p.call({ action: "switch", name: "rewsettle", model: "fake/fake-model", message: "SAY second-turn", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "rewsettle.sready")));
+		const beforeSettleReqs = requestsBy("rewsettle").length;
+		await p.call({ action: "rewind", name: "rewsettle", at: stAt });
+		await p.call({ action: "send", to: "rewsettle", body: "SAY wake-after-settle" }, "team");
+		fs.writeFileSync(join(gateDir, "rewsettle.srelease"), "");
+		const sAborted = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewsettle" && asMessage(e).details?.status === "aborted", sFrom);
+		const sRewNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "rewsettle" && asMessage(e).content.includes("rewound to entry"), sFrom);
+		const sSettled = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewsettle" && asMessage(e).details?.status === "settled", p.events.indexOf(sRewNotice));
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(sSettled));
+		assert.equal(requestsBy("rewsettle").length, beforeSettleReqs + 1);
+		assert.ok(requestsBy("rewsettle").at(-1).messages.some((m) => rawText(m).includes("SAY wake-after-settle")));
+		assert.ok(!requestsBy("rewsettle").at(-1).messages.some((m) => rawText(m).includes("drop-settle-tail")));
+		assert.ok(p.events.indexOf(sAborted) >= 0);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 4. Run ends on its own (settled) before boundary -> rewind applied after exit, and DM arriving between accept and exit wakes once.
+		await p.call({ action: "run", name: "rewown", args: ["--no-extensions", "-e", settleGate, "-e", shutdownGate, "-e", extPath], message: "SAY own-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const ownTree = (await p.call({ action: "tree", name: "rewown" })).text;
+		const ownAt = ownTree.match(/^[*@] ([0-9a-f]+) assistant: own-base$/m)?.[1] ?? assert.fail(ownTree);
+		await p.call({ action: "switch", name: "rewown", model: "fake/fake-keep", message: "SAY own-drop" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const ownFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "rewown.sarm"), "");
+		fs.writeFileSync(join(gateDir, "rewown.xarm"), "");
+		await p.call({ action: "switch", name: "rewown", model: "fake/fake-model", message: "SAY own-finishing", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "rewown.sready")));
+		await p.call({ action: "rewind", name: "rewown", at: ownAt });
+		// Release settle (no unread messages -> settles normally), then wait for shutdown gate before sending DM.
+		fs.writeFileSync(join(gateDir, "rewown.srelease"), "");
+		const ownFirst = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewown" && asMessage(e).details?.status === "settled", ownFrom);
+		assert.match(trimmed(asMessage(ownFirst)).content, /own-finishing$/);
+		await until(() => fs.existsSync(join(gateDir, "rewown.xready")));
+		const ownDm = await p.call({ action: "send", to: "rewown", body: "SAY dm-before-exit" }, "team");
+		assert.match(plain(ownDm.text), /\(running\)\.$/);
+		assert.ok(!p.messages(ownFrom).some((m) => m.customType === "subagent-notice" && m.content.includes("rewound to entry")));
+		fs.writeFileSync(join(gateDir, "rewown.xrelease"), "");
+		const ownNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "rewown" && asMessage(e).content.includes("rewound to entry"), ownFrom);
+		assert.equal(trimmed(asMessage(ownNotice)).content, `[subagent] rewown rewound to entry ${ownAt} (leaf ${ownAt}) at its safe point.`);
+		const ownSecond = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewown" && asMessage(e).details?.status === "settled", p.events.indexOf(ownNotice));
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(ownSecond));
+		assert.match(trimmed(asMessage(ownSecond)).content, /dm-before-exit$/);
+		assert.ok(!requestsBy("rewown").at(-1).messages.some((m) => rawText(m).includes("own-drop")));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 5. Run ends on a model error -> rewind applied after exit.
+		await p.call({ action: "run", name: "rewerr", args: ["-e", startGate], message: "SAY err-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const errTree = (await p.call({ action: "tree", name: "rewerr" })).text;
+		const errAt = errTree.match(/^[*@] ([0-9a-f]+) assistant: err-base$/m)?.[1] ?? assert.fail(errTree);
+		await p.call({ action: "switch", name: "rewerr", model: "fake/fake-keep", message: "SAY err-drop" });
+		await until(() => childPids(p.child.pid).length === 0);
+		fs.writeFileSync(join(gateDir, "rewerr.arm"), "");
+		const errFrom = p.events.length;
+		await p.call({ action: "switch", name: "rewerr", model: "fake/fake-model", message: "FAIL model-died", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "rewerr.bready")));
+		await p.call({ action: "rewind", name: "rewerr", at: errAt, message: "SAY recovered-from-error" });
+		fs.writeFileSync(join(gateDir, "rewerr.brelease"), "");
+		await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewerr" && asMessage(e).details?.status === "error", errFrom);
+		const errNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "rewerr" && asMessage(e).content.includes("rewound to entry"), errFrom);
+		assert.equal(trimmed(asMessage(errNotice)).content, `[subagent] rewerr rewound to entry ${errAt} (leaf ${errAt}) at its safe point.`);
+		const errRecovered = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewerr" && asMessage(e).details?.status === "settled", p.events.indexOf(errNotice));
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(errRecovered));
+		assert.match(trimmed(asMessage(errRecovered)).content, /recovered-from-error$/);
+		assert.ok(!requestsBy("rewerr").at(-1).messages.some((m) => rawText(m).includes("err-drop")));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 6. Peer DM sent before a queued rewind is accepted and never read by the run wakes the member after the rewind.
+		await p.call({ action: "run", name: "rewpeer", message: "SAY peer-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const peerTree = (await p.call({ action: "tree", name: "rewpeer" })).text;
+		const peerAt = peerTree.match(/^[*@] ([0-9a-f]+) assistant: peer-base$/m)?.[1] ?? assert.fail(peerTree);
+		const readyP = join(gateDir, "rewpeer.ready");
+		const releaseP = join(gateDir, "rewpeer.release");
+		const peerFrom = p.events.length;
+		await p.call({ action: "switch", name: "rewpeer", model: "fake/fake-keep", message: `BASH : > ${q(readyP)}; while [ ! -f ${q(releaseP)} ]; do sleep 0.05; done`, waitMs: 0 });
+		await until(() => fs.existsSync(readyP));
+		const peerSender = await p.call({ action: "run", name: "peersender", message: `TEAM ${JSON.stringify({ action: "send", to: "rewpeer", body: "SAY from-peer-before-rewind" })}` });
+		assert.match(plain(peerSender.text), /team: Sent #\d+ to rewpeer \(running\)\.$/);
+		const qPeerRew = await p.call({ action: "rewind", name: "rewpeer", at: peerAt });
+		assert.ok(!qPeerRew.isError, qPeerRew.text);
+		fs.writeFileSync(releaseP, "");
+		const peerNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "rewpeer" && asMessage(e).content.includes("rewound to entry"), peerFrom);
+		const peerWoken = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "rewpeer" && asMessage(e).details?.status === "settled", p.events.indexOf(peerNotice));
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(peerWoken));
+		assert.match(trimmed(asMessage(peerWoken)).content, /from-peer-before-rewind$/);
+		assert.ok(requestsBy("rewpeer").at(-1).messages.some((m) => rawText(m).includes("SAY from-peer-before-rewind")));
+		await until(() => childPids(p.child.pid).length === 0);
+	} finally {
+		for (const name of ["cmpq", "rewtool", "rewsettle", "rewown", "rewerr", "rewpeer"]) {
+			for (const ext of ["release", "srelease", "brelease", "crelease", "xrelease"]) fs.writeFileSync(join(gateDir, `${name}.${ext}`), "");
+		}
+		await p.close();
+	}
+});
+
+await step("abort with retire false or true cancels a queued rewind without moving the session", async () => {
+	const p = startParent(["--session-dir", join(WORK_DIR, "t3-cancel-sessions")]);
+	current = p;
+	const ready1 = join(WORK_DIR, "t3-c1-ready");
+	const release1 = join(WORK_DIR, "t3-c1-release");
+	const ready2 = join(WORK_DIR, "t3-c2-ready");
+	const release2 = join(WORK_DIR, "t3-c2-release");
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	try {
+		for (const [name, ready, release, retire] of [
+			["rewcan1", ready1, release1, false],
+			["rewcan2", ready2, release2, true],
+		]) {
+			await p.call({ action: "run", name, message: "SAY turn-one" });
+			const t1 = (await p.call({ action: "tree", name })).text;
+			const a1 = t1.match(/^[*@] ([0-9a-f]+) assistant: turn-one$/m)?.[1] ?? assert.fail(t1);
+			const from = p.events.length;
+			await p.call({ action: "send", to: name, body: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done` }, "team");
+			await until(() => fs.existsSync(ready));
+			const queued = await p.call({ action: "rewind", name, at: a1 });
+			assert.ok(!queued.isError, queued.text);
+			const aborted = await p.call({ action: "abort", name, retire });
+			assert.ok(!aborted.isError, aborted.text);
+			fs.writeFileSync(release, "");
+			await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === name, from);
+			await until(() => childPids(p.child.pid).length === 0);
+			assert.ok(!p.messages(from).some((m) => m.customType === "subagent-notice" && m.content.includes("rewound to entry")));
+			assert.doesNotMatch((await p.call({ action: "tree", name })).text, /main rewound your session/);
+		}
+	} finally {
+		fs.writeFileSync(release1, "");
+		fs.writeFileSync(release2, "");
+		await p.close();
+	}
+});
+
+await step("live fork snapshots a running member without stopping it, inherits cut settings, preserves a team-message default leaf, and applies explicit at once", async () => {
+	const gateDir = join(WORK_DIR, "t4-live-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const swapExt = join(gateDir, "livesrc-swap.ts");
+	fs.writeFileSync(
+		swapExt,
+		`export default function (pi) {
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.sessionManager.getSessionId() !== "livesrc") return;
+		const model = ctx.modelRegistry.find("fake", "fake-think");
+		if (!model || !(await pi.setModel(model))) throw new Error("fake-think not found");
+		pi.setThinkingLevel("high");
+	});
+}
+`,
+	);
+	const ctxGateExt = join(gateDir, "t4-ctx-gate.ts");
+	fs.writeFileSync(
+		ctxGateExt,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("context", async (_event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.carm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.cready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.crelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const p = startParent(["--session-dir", join(WORK_DIR, "t4-live-fork-sessions")]);
+	current = p;
+	const ready = join(gateDir, "livesrc.ready");
+	const release = join(gateDir, "livesrc.release");
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	try {
+		await p.call({ action: "run", name: "livesrc", model: "fake/fake-model:off", args: ["-e", swapExt, "-e", ctxGateExt], message: "SAY cut-one" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const srcFrom = p.events.length;
+		await p.call({ action: "send", to: "livesrc", body: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done` }, "team");
+		await until(() => fs.existsSync(ready));
+
+		const srcTreeBefore = (await p.call({ action: "tree", name: "livesrc" })).text;
+		const forked = await p.call({ action: "run", name: "livechild", from: "livesrc", message: "SAY child-from-live" });
+		assert.ok(!forked.isError, forked.text);
+		assert.match(forked.text, /^\[settled\] subagent livechild · fake\/fake-think:high [^\n]*\n\nchild-from-live$/);
+		assert.match((await p.call({ action: "status", name: "livesrc", waitMs: 0 })).text, /^\[running\] subagent livesrc /);
+		const childReq = requestsBy("livechild")[0];
+		assert.equal(childReq.model, "fake-think");
+		assert.equal(childReq.reasoning_effort, "high");
+		const childSeen = childReq.messages.map(rawText).join("\n");
+		assert.ok(childSeen.includes("SAY cut-one") && childSeen.includes("cut-one"), childSeen);
+		assert.ok(childSeen.includes("[team] This session was forked from livesrc at entry "), childSeen);
+		assert.equal((await p.call({ action: "tree", name: "livesrc" })).text, srcTreeBefore, "live source session was modified");
+
+		// Arm context gate on livesrc before releasing bash so turn_end commits a team-message and context pauses with team-message as leafId.
+		await p.call({ action: "send", to: "livesrc", body: "LIVE-TEAM-LEAF" }, "team");
+		fs.writeFileSync(join(gateDir, "livesrc.carm"), "");
+		fs.writeFileSync(release, "");
+		await until(() => fs.existsSync(join(gateDir, "livesrc.cready")));
+		const liveSrcTree = (await p.call({ action: "tree", name: "livesrc" })).text;
+		const liveLeafId = liveSrcTree.match(/^@\s+([0-9a-f]+) custom:team-message:/m)?.[1] ?? assert.fail(liveSrcTree);
+		const liveLeafFork = await p.call({ action: "run", name: "liveleaf", from: "livesrc", message: "SAY live-team-leaf" });
+		assert.ok(!liveLeafFork.isError, liveLeafFork.text);
+		assert.ok(requestsBy("liveleaf")[0].messages.some((m) => rawText(m).includes("LIVE-TEAM-LEAF")), "live team-message default leaf was dropped");
+		const liveLeafTree = (await p.call({ action: "tree", name: "liveleaf" })).text;
+		assert.match(liveLeafTree, new RegExp(`^\\*\\s+${liveLeafId} custom:team-message:`, "m"), "fork did not keep the source's exact live leaf");
+		fs.writeFileSync(join(gateDir, "livesrc.crelease"), "");
+		const srcDone = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "livesrc", srcFrom);
+		assert.match(trimmed(asMessage(srcDone)).content, /^\[settled\] subagent livesrc /);
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(srcDone));
+		assert.doesNotMatch((await p.call({ action: "tree", name: "livesrc" })).text, /This session was forked from/);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// Stopped member with a team-message leaf preserves it by default; explicit at on user message drops that user message.
+		await p.call({ action: "run", name: "leafsrc", model: "fake/fake-keep", args: ["-e", compactor], message: "SAY kept-turn" });
+		await until(() => childPids(p.child.pid).length === 0);
+		await p.call({ action: "switch", name: "leafsrc", model: "fake/fake-model", message: "SAY drop-this-user" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const lTree = (await p.call({ action: "tree", name: "leafsrc" })).text;
+		const dropUserId = lTree.match(/^\* ([0-9a-f]+) user: SAY drop-this-user$/m)?.[1] ?? assert.fail(lTree);
+		const rw = await p.call({ action: "rewind", name: "leafsrc", at: dropUserId, wake: false, message: "KEEP-STOPPED-TEAM-LEAF" });
+		assert.ok(!rw.isError, rw.text);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		const keepLeafFork = await p.call({ action: "run", name: "forkteamleaf", from: "leafsrc", message: "SAY after-team-leaf" });
+		assert.ok(!keepLeafFork.isError, keepLeafFork.text);
+		assert.ok(requestsBy("forkteamleaf")[0].messages.some((m) => rawText(m).includes("KEEP-STOPPED-TEAM-LEAF")), "stopped team-message default leaf was dropped");
+
+		const dropUserFork = await p.call({ action: "run", name: "forkdropuser", from: "leafsrc", at: dropUserId, message: "SAY after-explicit-at" });
+		assert.ok(!dropUserFork.isError, dropUserFork.text);
+		assert.ok(!requestsBy("forkdropuser")[0].messages.some((m) => rawText(m).includes("drop-this-user")), "explicit at on user message kept that user message");
+	} finally {
+		fs.writeFileSync(release, "");
+		fs.writeFileSync(join(gateDir, "livesrc.crelease"), "");
+		await p.close();
+	}
+});
+
+await step("live fork handles concurrent name collisions cleanly, falls back offline, allows active compaction, refuses launching, and preserves settled exit controls", async () => {
+	const gateDir = join(WORK_DIR, "t4-cf-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const startGate = join(gateDir, "t4-start-gate.ts");
+	fs.writeFileSync(
+		startGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("session_start", async (_event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.arm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.sready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.srelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const settleGate = join(gateDir, "t4-settle-gate.ts");
+	fs.writeFileSync(
+		settleGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (event.outcome !== "completed") return;
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.sarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.bready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.brelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const shutdownGate = join(gateDir, "t4-shutdown-gate.ts");
+	fs.writeFileSync(
+		shutdownGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.xarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.xready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.xrelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const compactGate = join(gateDir, "t4-cmp-gate.ts");
+	fs.writeFileSync(
+		compactGate,
+		`import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("session_before_compact", async (event) => {
+		if (!event.customInstructions?.startsWith("GATE")) return;
+		writeFileSync(join(${JSON.stringify(gateDir)}, "cmp.ready"), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, "cmp.release"))) await new Promise((done) => setTimeout(done, 20));
+		return { compaction: { summary: "gated", firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore } };
+	});
+}
+`,
+	);
+	const releaseOnForkExt = join(gateDir, "t4-release-on-fork.ts");
+	fs.writeFileSync(
+		releaseOnForkExt,
+		`import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.registerTool({
+		name: "release_on_fork",
+		label: "ReleaseOnFork",
+		description: "Verifies source is forking and releases its shutdown gate.",
+		parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				const probe = await ctx.executeTool("subagent", { action: "compact", name: params.name });
+				return { content: [{ type: "text", text: probe.result.content.map((c) => c.text).join("") }], details: undefined };
+			} finally {
+				writeFileSync(join(${JSON.stringify(gateDir)}, \`\${params.name}.xrelease\`), "");
+			}
+		},
+	});
+}
+`,
+	);
+	const extPath = fileURLToPath(new URL("..", import.meta.url));
+	const p = startParent(["--session-dir", join(WORK_DIR, "t4-cf-sessions"), "-e", releaseOnForkExt]);
+	current = p;
+	const ready = join(gateDir, "colsrc.ready");
+	const release = join(gateDir, "colsrc.release");
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	try {
+		const subagentsDir = join((await p.request({ type: "get_state" })).data.sessionFile.replace(/\.jsonl$/, ""), "subagents");
+		await p.call({ action: "run", name: "colsrc", message: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done`, waitMs: 0 });
+		await until(() => fs.existsSync(ready));
+
+		// 1a. Concurrent live fork vs plain run with the same name -> one wins, one fails cleanly, only 1 session file.
+		const from1 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "run", name: "coldup1", description: ROLE, from: "colsrc", message: "SAY fork-wins" }],
+			["subagent", { action: "run", name: "coldup1", description: ROLE, message: "SAY plain-wins" }],
+		])}`);
+		const ends1 = p.events.slice(from1).filter((e) => e.type === "tool_execution_end");
+		assert.equal(ends1.filter((e) => !e.isError).length, 1);
+		assert.equal(ends1.filter((e) => e.isError).length, 1);
+		assert.match(ends1.find((e) => e.isError).result.content[0].text, /coldup1 is already a member/);
+		assert.equal(fs.readdirSync(join(subagentsDir, "coldup1")).filter((f) => f.endsWith(".jsonl")).length, 1);
+
+		// 1b. Concurrent live forks with the same name -> one wins, one fails cleanly, only 1 session file.
+		const from2 = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "run", name: "coldup2", description: ROLE, from: "colsrc", message: "SAY a" }],
+			["subagent", { action: "run", name: "coldup2", description: ROLE, from: "colsrc", message: "SAY b" }],
+		])}`);
+		const ends2 = p.events.slice(from2).filter((e) => e.type === "tool_execution_end");
+		assert.equal(ends2.filter((e) => !e.isError).length, 1);
+		assert.equal(ends2.filter((e) => e.isError).length, 1);
+		assert.match(ends2.find((e) => e.isError).result.content[0].text, /coldup2 is already a member/);
+		assert.equal(fs.readdirSync(join(subagentsDir, "coldup2")).filter((f) => f.endsWith(".jsonl")).length, 1);
+
+		fs.writeFileSync(release, "");
+		await p.call({ action: "status", name: "colsrc", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 2. Live fork whose source run ends during the snapshot falls back to the offline path.
+		await p.call({ action: "run", name: "fbsrc", args: ["-e", startGate], message: "SAY fallback-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		fs.writeFileSync(join(gateDir, "fbsrc.arm"), "");
+		await p.call({ action: "send", to: "fbsrc", body: "SAY turn2-aborted" }, "team");
+		await until(() => fs.existsSync(join(gateDir, "fbsrc.sready")));
+		const fbFrom = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "run", name: "fbchild", description: ROLE, from: "fbsrc", message: "SAY after-fallback" }],
+			["subagent", { action: "abort", name: "fbsrc", retire: false, when: "now" }],
+		])}`);
+		const fbEnds = p.events.slice(fbFrom).filter((e) => e.type === "tool_execution_end");
+		const fbForkEnd = fbEnds.find((e) => e.toolCallId.endsWith("_0"));
+		const fbAbrEnd = fbEnds.find((e) => e.toolCallId.endsWith("_1"));
+		assert.ok(!fbForkEnd.isError, fbForkEnd.result.content[0].text);
+		assert.match(fbForkEnd.result.content[0].text, /after-fallback$/);
+		assert.ok(!fbAbrEnd.isError, fbAbrEnd.result.content[0].text);
+		assert.ok(requestsBy("fbchild")[0].messages.some((m) => rawText(m).includes("SAY fallback-base")));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 3. Active compaction run can be forked live without stopping compaction; launching member is refused.
+		await p.call({ action: "run", name: "cmpsrc", model: "fake/fake-keep", args: ["-e", compactGate], message: "SAY cmp-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		await p.call({ action: "compact", name: "cmpsrc", instructions: "GATE", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "cmp.ready")));
+		const cmpFork = await p.call({ action: "run", name: "cmpchild", from: "cmpsrc", message: "SAY during-compact" });
+		assert.ok(!cmpFork.isError, cmpFork.text);
+		assert.match(cmpFork.text, /\n\nduring-compact(\n|$)/);
+		assert.match((await p.call({ action: "status", name: "cmpsrc", waitMs: 0 })).text, /^\[compacting\] subagent cmpsrc /);
+		fs.writeFileSync(join(gateDir, "cmp.release"), "");
+		await p.call({ action: "status", name: "cmpsrc", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+
+		await p.call({ action: "run", name: "lnchsrc", args: ["-e", shutdownGate], message: "SAY first" });
+		await until(() => childPids(p.child.pid).length === 0);
+		fs.writeFileSync(join(gateDir, "lnchsrc.xarm"), "");
+		await p.call({ action: "send", to: "lnchsrc", body: "SAY exiting-now" }, "team");
+		await until(() => fs.existsSync(join(gateDir, "lnchsrc.xready")));
+		await p.call({ action: "send", to: "lnchsrc", body: "SAY queued-launch" }, "team");
+		const lnchFork = await p.call({ action: "run", name: "lnchnope", from: "lnchsrc", message: "SAY nope" });
+		assert.ok(lnchFork.isError, lnchFork.text);
+		assert.match(lnchFork.text, /^lnchsrc is launching; fork from it once it has started$/);
+		assert.ok(!fs.existsSync(join(subagentsDir, "lnchnope")));
+		fs.writeFileSync(join(gateDir, "lnchsrc.xrelease"), "");
+		await p.call({ action: "status", name: "lnchsrc", waitMs: 30_000 });
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 4. Settled->exiting source with queued compaction or queued rewind still executes its pending exit work after offline fork.
+		await p.call({ action: "run", name: "exitq", model: "fake/fake-keep", args: ["--no-extensions", "-e", settleGate, "-e", shutdownGate, "-e", compactor, "-e", extPath], message: "SAY q-one" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const qFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "exitq.sarm"), "");
+		fs.writeFileSync(join(gateDir, "exitq.xarm"), "");
+		await p.call({ action: "send", to: "exitq", body: "SAY q-finishing" }, "team");
+		await until(() => fs.existsSync(join(gateDir, "exitq.bready")));
+		await p.call({ action: "compact", name: "exitq", instructions: "keep exitq", message: "SAY q-resumed" });
+		fs.writeFileSync(join(gateDir, "exitq.brelease"), "");
+		await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "exitq" && asMessage(e).details?.status === "settled", qFrom);
+		await until(() => fs.existsSync(join(gateDir, "exitq.xready")));
+		const fqFrom = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "run", name: "exitqfork", description: ROLE, from: "exitq", message: "SAY q-fork-ok" }],
+			["release_on_fork", { name: "exitq" }],
+		])}`);
+		const fqEnds = p.events.slice(fqFrom).filter((e) => e.type === "tool_execution_end");
+		assert.ok(!fqEnds.find((e) => e.toolCallId.endsWith("_0")).isError);
+		assert.match(fqEnds.find((e) => e.toolCallId.endsWith("_1")).result.content[0].text, /^exitq is forking; try again once that call returns$/);
+		const qResumed = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "exitq" && asMessage(e).content.includes("q-resumed"), fqFrom);
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(qResumed));
+		await until(() => childPids(p.child.pid).length === 0);
+
+		await p.call({ action: "run", name: "exitr", args: ["--no-extensions", "-e", settleGate, "-e", shutdownGate, "-e", extPath], message: "SAY r-base" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const rTree = (await p.call({ action: "tree", name: "exitr" })).text;
+		const rAt = rTree.match(/^[*@] ([0-9a-f]+) assistant: r-base$/m)?.[1] ?? assert.fail(rTree);
+		await p.call({ action: "switch", name: "exitr", model: "fake/fake-keep", message: "SAY r-drop" });
+		await until(() => childPids(p.child.pid).length === 0);
+		const rFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "exitr.sarm"), "");
+		fs.writeFileSync(join(gateDir, "exitr.xarm"), "");
+		await p.call({ action: "switch", name: "exitr", model: "fake/fake-model", message: "SAY r-finishing", waitMs: 0 });
+		await until(() => fs.existsSync(join(gateDir, "exitr.bready")));
+		await p.call({ action: "rewind", name: "exitr", at: rAt, message: "SAY r-resumed" });
+		fs.writeFileSync(join(gateDir, "exitr.brelease"), "");
+		await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "exitr" && asMessage(e).details?.status === "settled", rFrom);
+		await until(() => fs.existsSync(join(gateDir, "exitr.xready")));
+		const frFrom = p.events.length;
+		await p.say(`PAR ${JSON.stringify([
+			["subagent", { action: "run", name: "exitrfork", description: ROLE, from: "exitr", message: "SAY r-fork-ok" }],
+			["release_on_fork", { name: "exitr" }],
+		])}`);
+		const frEnds = p.events.slice(frFrom).filter((e) => e.type === "tool_execution_end");
+		assert.ok(!frEnds.find((e) => e.toolCallId.endsWith("_0")).isError);
+		assert.match(frEnds.find((e) => e.toolCallId.endsWith("_1")).result.content[0].text, /^exitr is forking; try again once that call returns$/);
+		assert.ok(requestsBy("exitrfork")[0].messages.some((m) => rawText(m).includes("SAY r-drop")), "fork did not see pre-rewind conversation");
+		const rNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "exitr" && asMessage(e).content.includes("rewound to entry"), frFrom);
+		const rResumed = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "exitr" && asMessage(e).content.includes("r-resumed"), p.events.indexOf(rNotice));
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(rResumed));
+		const rResumedReq = requestsBy("exitr").findLast((b) => b.messages.some((m) => rawText(m).includes("SAY r-resumed")));
+		assert.ok(rResumedReq && !rResumedReq.messages.some((m) => rawText(m).includes("r-drop")));
+		await until(() => childPids(p.child.pid).length === 0);
+	} finally {
+		fs.writeFileSync(release, "");
+		for (const name of ["fbsrc", "lnchsrc", "exitq", "exitr"]) {
+			for (const ext of ["srelease", "brelease", "xrelease"]) fs.writeFileSync(join(gateDir, `${name}.${ext}`), "");
+		}
+		fs.writeFileSync(join(gateDir, "cmp.release"), "");
 		await p.close();
 	}
 });

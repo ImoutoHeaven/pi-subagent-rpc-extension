@@ -21,8 +21,11 @@ export type RunStatus = "settled" | "aborted" | "error";
 export type AbortedBy = "main" | "extension";
 /** The RPC command a run starts with. */
 export type Launch = { type: "prompt"; message: string } | { type: "compact"; customInstructions?: string };
-/** A chained command, or a function that makes it once the step before it is over, such as a prompt that tells how a compaction went. */
-export type Step = Launch | (() => Launch);
+/**
+ * A chained command, or a function that makes it once the step before it is over, such as a prompt that tells how a compaction went;
+ * undefined ends the run there as aborted by the parent.
+ */
+export type Step = Launch | (() => Promise<Launch | undefined>);
 
 export interface RunOwner {
 	/** Every record the child writes, before the run's own bookkeeping. */
@@ -43,8 +46,8 @@ export interface Run {
 	 * `atBoundary`: the child aborts its run itself at the safe point it reached, so no abort command is sent.
 	 */
 	stop(signal?: AbortSignal, atBoundary?: boolean): Promise<void>;
-	/** Sends an RPC command and resolves to its response; a run that ends first resolves it as failed. */
-	command(record: object): Promise<{ success: boolean; error?: string; data?: any }>;
+	/** Sends an RPC command and resolves to its response; a run that ends first, or an aborted `signal`, resolves it as failed. */
+	command(record: object, signal?: AbortSignal): Promise<{ success: boolean; error?: string; data?: any }>;
 	/** Commands the same process runs, in order, once its current run stops, instead of the run concluding; an abort from the parent cancels them. */
 	chain(commands: Step[]): void;
 	/** Ends the process whatever its state, for the end of the parent session. */
@@ -108,6 +111,8 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 	let chained: Step[] = [];
 	/** A chained command started the current step: the run stopped at its safe point and goes on in this process. */
 	let inChain = false;
+	/** A chained step function is making the next command. */
+	let stepping = false;
 	/** command() calls waiting for their responses, by id. */
 	const awaiting = new Map<string, (response: { success: boolean; error?: string; data?: any }) => void>();
 	let busy = false;
@@ -171,7 +176,23 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 			settledAborted = false;
 			inChain = true;
 			const next = chained.shift() as Step;
-			return send(typeof next === "function" ? next() : next);
+			if (typeof next !== "function") return send(next);
+			stepping = true;
+			void next().then(
+				(command) => {
+					stepping = false;
+					if (finished) return;
+					if (command && !aborting) return send(command);
+					chained = [];
+					finish("aborted", null, "main");
+				},
+				(error) => {
+					stepping = false;
+					chained = [];
+					finish("error", error instanceof Error ? error.message : String(error));
+				},
+			);
+			return;
 		}
 		if (aborting) finish("aborted", null, "main");
 		else if (settledAborted) finish("aborted", null, "extension");
@@ -181,7 +202,7 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 
 	// Pi's events can lag its state, so Pi's own isStreaming and isCompacting confirm a run is over.
 	const maybeFinish = () => {
-		if (finished || busy || compacting || gate || probe || !replied) return;
+		if (finished || stepping || busy || compacting || gate || probe || !replied) return;
 		probe = `probe-${hex()}`;
 		write({ id: probe, type: "get_state" });
 	};
@@ -283,7 +304,7 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 		if (ended) return;
 		ended = true;
 		// A process that exits with chained commands left, or before one answered, ends its run there.
-		const interrupted = chained.length > 0 || (inChain && !replied);
+		const interrupted = chained.length > 0 || stepping || (inChain && !replied);
 		chained = [];
 		if (aborting) finish("aborted", null, "main");
 		else if (clean && !busy && !compacting && !gate && !interrupted) conclude();
@@ -301,11 +322,20 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 	return {
 		exited,
 		fail,
-		command(record) {
+		command(record, signal) {
+			if (signal?.aborted) return Promise.resolve({ success: false, error: "cancelled" });
 			if (finished) return Promise.resolve({ success: false, error: "the run ended" });
 			const id = `cmd-${hex()}`;
 			return new Promise((done) => {
-				awaiting.set(id, done);
+				const onAbort = () => {
+					awaiting.delete(id);
+					done({ success: false, error: "cancelled" });
+				};
+				awaiting.set(id, (response) => {
+					signal?.removeEventListener("abort", onAbort);
+					done(response);
+				});
+				signal?.addEventListener("abort", onAbort, { once: true });
 				write({ id, ...record });
 			});
 		},

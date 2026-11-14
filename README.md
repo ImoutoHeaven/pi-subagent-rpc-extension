@@ -4,7 +4,7 @@ Runs named Pi subagents as session-bound `pi --mode rpc` child processes that
 coordinate with the main agent and each other through a shared board and direct
 messages.
 
-## Requirements and Quickstart
+## Requirements and quickstart
 
 Requires Pi `1.5.2`.
 
@@ -18,15 +18,17 @@ For a single run with `pi -e /path/to/pi-subagent-rpc-extension`, also pass
 `args: ["-e", "/absolute/path/to/pi-subagent-rpc-extension"]` on each
 `subagent run`, because child processes do not inherit `-e`.
 
-## Workflow and Example
+## Workflow and example
 
 The extension registers two tools:
 
 - **`subagent`** (`main` only): hires members (`run`, with optional `from`/`at`
-  to fork a stopped member's or `main`'s session), checks progress or results
-  (`status`), inspects session trees (`tree`), rewinds member sessions
-  (`rewind`), stops or retires members (`abort`), compacts member context
-  (`compact`), and switches member model or thinking level (`switch`).
+  to fork a member's or `main`'s session; a running member keeps running, and
+  the fork takes the model and thinking of the source's session), checks
+  progress or results (`status`), inspects session trees (`tree`), rewinds
+  member sessions (`rewind`), stops or retires members (`abort`), compacts
+  member context (`compact`), and switches member model or thinking level
+  (`switch`).
 - **`team`** (`main` and all members): posts to the board or sends direct
   messages (`send`), reads threads or direct messages (`history`), waits for
   messages (`wait`), lists the roster (`members`), and sets the topic (`topic`,
@@ -52,17 +54,21 @@ When something in the team changed since the caller last saw it, results of
 such as a member that stopped or whose context passed another 10% of its
 compact point.
 
-## Key Constraints
+## Key constraints
 
 - **Single-level delegation**: Only `main` has `subagent` and can hire members
   (`2–24` lowercase letters, digits, or hyphens, starting with a letter and no
   trailing hyphen; each name is used once per team). Members keep their normal Pi tools
   and receive `team`, but not `subagent`.
 - **Safe points vs. immediate interruption**: On a running member, `abort`,
-  `compact`, and `switch` default to `when: "next"`, acting after current tool
-  calls finish and before the next model request. `when: "now"` interrupts at
-  once; on an immediate stop, a started run gets up to `10` seconds to conclude
-  after `abort` before its Pi process is terminated.
+  `compact`, `switch`, and `rewind` act at its next safe point by default,
+  after current tool calls finish and before the next model request, also
+  when new messages would continue a reply without tool calls.
+  `when: "now"` interrupts at once; on an immediate stop, a started run gets
+  up to `10` seconds to conclude after `abort` before its Pi process is
+  terminated. Calls that change or fork a member fail while an immediate
+  `switch` or `compact` restarts it, a `rewind` call on it runs, or a fork
+  copies its stopped session.
 - **Required `retire` and abort lock**: `subagent abort` requires
   `retire: true | false`. `true` permanently removes the member from the team;
   `false` stops the member and locks it until `main` gives it new work.
@@ -75,7 +81,7 @@ compact point.
   write isolation. Concurrent Pi processes on the same parent session are
   unsupported.
 
-## Testing and Reference
+## Testing and reference
 
 ```sh
 npm test

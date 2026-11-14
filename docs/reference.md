@@ -1,11 +1,11 @@
-# pi-subagent-rpc-extension Reference
+# pi-subagent-rpc-extension reference
 
 Authoritative tool schemas and RPC contracts live in
 [`src/protocol.ts`](../src/protocol.ts), [`src/subagent.ts`](../src/subagent.ts),
 [`src/team.ts`](../src/team.ts), [`src/child.ts`](../src/child.ts), and
 [`src/rpc.ts`](../src/rpc.ts).
 
-## 1. `subagent` Tool (`main` only)
+## 1. `subagent` tool (`main` only)
 
 - **`run`**: Hires a new member, posts `joined: <name> — <description>` to the
   board, and starts a `pi --mode rpc` run on `message`.
@@ -14,8 +14,10 @@ Authoritative tool schemas and RPC contracts live in
     including after retirement; use `team send` to message an existing member.
   - `description` (required): One-line role description, up to `100` characters.
   - `message` (required): Initial task prompt.
-  - `model`: `provider/id[:thinking]`. Defaults to the source member's current
-    model and thinking when `from` names a member, otherwise the parent's.
+  - `model`: `provider/id[:thinking]`. When `from` names a member, defaults to
+    the model and thinking its session uses when the conversation is copied,
+    also with an `at` that selects an earlier entry; a `switch` still pending
+    on the source stays with it. Otherwise defaults to the parent's.
   - `cwd`: Working directory (resolved from the parent's `cwd`; defaults to the
     source member's `cwd` when `from` names a member, otherwise the parent's).
   - `args`: Extra Pi CLI options (`--tools`, `--exclude-tools`, `-e`,
@@ -25,16 +27,21 @@ Authoritative tool schemas and RPC contracts live in
     `--session-id`, `--session-dir`, `--continue`, `-c`, `--resume`, `-r`,
     `--fork`, `--export`, `--model`, `--provider`, `--thinking`), and cannot
     remove the `team` tool or unload this extension.
-  - `from`: Stopped member name (retired allowed) or `"main"` to fork the
-    new member's session from. Copies the source conversation without modifying
-    the source. Fails if a member source is busy (`"<from> is <state>; fork from it once it has stopped"`),
-    has no session file (`"<from> has no session yet"`), or `"main"` has no
-    session file (`"the main session has no session file yet"`). All validation
+  - `from`: Member name (retired allowed) or `"main"` to fork the new
+    member's session from. Copies the source conversation without modifying
+    the source. A running source keeps running: the fork gets its conversation
+    as saved at that moment, without a reply still in progress, and the
+    source's queued actions stay with the source. Fails if a member source is
+    launching (`"<from> is launching; fork from it once it has started"`),
+    has a control call in flight (see Control calls), has no session file
+    (`"<from> has no session yet"`), or `"main"` has no session file
+    (`"the main session has no session file yet"`). All validation
     completes before any directory, session file, or team record is created.
   - `at`: Entry ID from `subagent tree` to fork at (rejected unless `from` is
     set, except on `rewind`, with `"at applies to rewind and run with from only"`).
-    Defaults to the source's leaf for a member, or before the current assistant
-    turn on `main` (or `main`'s leaf if none). Applies the leaf rule, appends the
+    Defaults to the source member's leaf, kept as it is. On `main`, defaults to
+    the point before the current assistant turn (or `main`'s leaf if none).
+    An explicit `at` and the `main` default apply the leaf rule. Appends the
     fork move notice (`[team] This session was forked from ...`), counts
     inherited branch messages as seen, and leaves context use unknown until
     the first reply.
@@ -45,14 +52,15 @@ Authoritative tool schemas and RPC contracts live in
   waits up to `waitMs` (`0–240000`, default `30000`) while busy and returns the
   progress report or final result (also works on retired members).
 - **Waits**: A `run`, `status`, `compact`, `rewind` (with `message` and
-  `wake: true`), or `switch` (with `message`) wait also ends early when a
+  `wake: true`, on a stopped member or with `when: "now"`), or `switch` (with
+  `message`) wait also ends early when a
   message for `main` is pending, or when another member ends whose result
   another call returns; the progress report then names that member.
 - **`abort`**: Requires `name` and `retire: true | false`, plus optional
   `when: "next" | "now"`.
-  - Stops the run or compaction, cancels any queued compaction, and sets the
-    abort lock (`stopped (only main wakes it)`). New work from `main` lifts it:
-    a direct message, `switch` with `message`, `rewind` with `message` and
+  - Stops the run or compaction, cancels any queued compaction or rewind, and
+    sets the abort lock (`stopped (only main wakes it)`). New work from `main`
+    lifts it: a direct message, `switch` with `message`, `rewind` with `message` and
     `wake: true`, or a post-compaction run with `message` and `wake: true`.
     `compact` or `rewind` with `wake: false` preserves the lock.
   - `retire: true` permanently removes the member from the active roster,
@@ -77,7 +85,10 @@ Authoritative tool schemas and RPC contracts live in
   - **Running member**: `when: "next"` (default) compacts at the next safe point
     and continues the run (reading `message` if given); if the run ends first,
     it compacts afterward as a stopped member. `when: "now"` stops the run
-    immediately and compacts as a stopped member.
+    immediately and compacts as a stopped member. Until the run continues
+    after that safe-point compaction, another `compact` fails
+    (`"<name> is already compacting or has a compaction queued"`), although
+    the member shows as running.
   - **Nothing to compact at a safe point**: When Pi finds nothing to compact,
     for example because the member just compacted itself, the run continues;
     the member's prompt and `main`'s notice both say so, and when
@@ -109,20 +120,44 @@ Authoritative tool schemas and RPC contracts live in
     capped at `16000` characters, keeping the last lines with
     `… <n> earlier lines omitted` after the header line.
 - **`rewind`**: Requires `name` and `at`; rejects retired members. Accepts
-  `message`, `wake` (default `true`; `false` requires `message`), `when: "now"`,
-  and `waitMs`.
-  - A busy member requires `when: "now"` (`"<name> is <state>; rewind with when: now stops it first"`).
-    Cancelling an immediate stop leaves the member stopped and locked without
-    rewinding.
-  - Fails with `"<name> has no session yet"` if the member has no session file.
-    Applies the leaf rule, appends a move notice (`[team] main rewound your session to entry <at>; ...`,
+  `message`, `wake` (default `true`; `false` requires `message`), `when`
+  (`"next"` or `"now"`), and `waitMs`.
+  - Checks `at` before acting, so an unknown entry leaves the member
+    untouched. Fails with `"<name> has no session yet"` if the member has no
+    session file.
+  - **Running member**: Without `when: "now"`, returns at once
+    (`It rewinds to entry <at> at its next safe point, ...; its result arrives then.`),
+    and `waitMs` does not apply. The run stops at its next safe point, and its
+    result arrives as for a stop. The rewind applies once the run's process
+    exits, also when the run ends on its own first, and `main` gets the notice
+    `rewound to entry <at> (leaf <id>) at its safe point.`, or
+    `could not rewind (<why>)` with the session as the run left it. Until
+    then, status shows ` · rewinds to entry <at> at its next safe point`;
+    `abort` and retirement cancel it, and `compact`, another `rewind`, and
+    `switch` with `message` fail (`"<name> already has a rewind queued"`).
+    A queued stop fails the call; a compacting member or a queued compaction
+    requires `when: "now"`.
+  - `when: "now"` stops a busy member at once, then rewinds. Cancelling the
+    stop leaves the member stopped and locked without rewinding.
+  - Applies the leaf rule, appends a move notice (`[team] main rewound your session to entry <at>; ...`,
     including `\n\nThe main agent's message:\n<message>` when `wake` is `false`),
     makes direct messages held only on the abandoned branch unread so they
     arrive again at the next run, and leaves context use unknown until the next
     reply.
   - With `message` and `wake: true`, unlocks the member and runs `message` from
     the rewound point; otherwise leaves the member stopped with its lock
-    unchanged.
+    unchanged. Its unread direct messages then wake it under the usual wake
+    rules, except those the move made unread again, which wait for its next
+    run.
+  - Files in the working directory keep their current contents; the move
+    notice tells the member so.
+- **Control calls**: While a `compact` or `switch` with `when: "now"` stops a
+  member and starts its compaction or next run, while a `rewind` call runs,
+  and while a `run` with `from` copies a stopped member's conversation,
+  `abort`, `compact`, `switch`, `rewind`, and `run` with `from` naming that
+  member fail with
+  `"<name> is <switching|compacting|rewinding|forking>; try again once that call returns"`.
+  `status` and `tree` still work.
 - **Leaf rule and move notice** (`rewind` and `run` with `from`/`at`): Unknown
   `at` fails with `"entry <at> is not in <name>'s session; see subagent tree"`.
   For a user message or a team/custom message, the leaf becomes its parent (the
@@ -130,14 +165,23 @@ Authoritative tool schemas and RPC contracts live in
   entry, the leaf becomes `at`. Each move appends a team move notice on the new
   branch to persist the leaf position without marking any team message seen.
 
-## 2. Safe Points and Process Termination
+## 2. Safe points and process termination
 
 Children use the parent's executable and installed Pi package's `./rpc-entry`.
 Standalone compiled hosts without that entry file are unsupported.
 
-A running member reaches a safe point at `turn_end` after current tool calls
-finish and before its next model request. A member waiting inside `team wait`
-returns early when `main` queues a safe-point `abort`, `compact`, or `switch`.
+A running member reaches a safe point after its current tool calls finish and
+before its next model request, and when a reply without tool calls is about to
+be followed by another request for messages that arrived meanwhile. Queued
+actions apply there first; if they stop the run, those messages stay unread
+for its next run. An `abort` or `rewind` that arrives while the safe point is
+still switching or compacting the member, and a `switch` that arrives during
+that compaction, apply at the same safe point, before the run continues. A run
+that ends without another model request applies them at its end: a queued
+abort reports the run's own result, a queued compaction or rewind applies
+after the process exits, and a pending switch applies to the next run. A
+member waiting inside `team wait` returns early when `main` queues a
+safe-point `abort`, `compact`, `switch`, or `rewind`.
 
 For an immediate stop (`abort` with `when: "now"`, `abort` on a compaction run,
 or `compact` / `switch` / `rewind` with `when: "now"`):
@@ -145,13 +189,13 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
 1. If Pi has not yet emitted `agent_start` (or `compaction_start` for a
    compaction run), process termination starts immediately.
 2. Otherwise, the parent sends `{ type: "abort" }` over RPC stdin and waits up
-   to `10` seconds (`ABORT_WAIT_MS`) for the run to conclude before termination.
+   to `10` seconds for the run to conclude before termination.
    Windows uses `taskkill /PID <pid> /T /F`; POSIX sends `SIGTERM` to the Pi
    process, followed by `SIGKILL` after `1` s if needed. An unresponsive POSIX
    child may leave descendants; this is not an OS sandbox. The `10` s timeout
    does not bound queued `when: "next"` safe-point requests.
 
-## 3. `team` Tool (`main` and all members)
+## 3. `team` tool (`main` and all members)
 
 - **`send`**: Omit `to` to post to the board (`#team`), or set `to` (member
   name, `"main"`, or array) for a direct message.
@@ -179,7 +223,7 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   role, and the topic.
 - **`topic`**: Sets the team topic (`1–2000` chars, `main` only).
 
-### Visibility, Digests, Wake Rules, and Replies
+### Visibility, digests, wake rules, and replies
 
 - **Visibility**: Members see the board and only direct messages they sent or
   received. `main` reads all messages via `team history`.
@@ -190,9 +234,8 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   - Board posts never wake stopped members.
   - Direct messages wake stopped members when sent by `main` or by a member
     whose run was started by `main`.
-  - A run woken by another member's direct message (`hop1`) cannot wake stopped
-    members.
-  - A member aborted by `main` (`locked`) wakes only for `main`.
+  - A run woken by another member's direct message cannot wake stopped members.
+  - A member aborted by `main` wakes only for `main`.
   - Stuck direct messages stay in the recipient's inbox and send a `team-notice`
     to `main`.
 - **Final reply routing**: A run woken by member `X` sends its final reply as a
@@ -201,7 +244,7 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   report to `main`. Replies over `16000` chars truncate in the report and write
   in full to `<member dir>/final.md`.
 
-### Context Use and Team Footers
+### Context use and team footers
 
 - **Context use**: `ctx 212K/300K 71%` is a member's context tokens after its
   last model reply or compaction, against its compact point (the model's
@@ -237,7 +280,7 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   - After the caller's context is compacted, the session starts again, or
     `main` moves in the session tree, the next footer lists everyone again.
 
-## 4. Session Files and Parent Lifecycle
+## 4. Session files and parent lifecycle
 
 - **Files**: For `<session>.jsonl`, team records live in `<session>/team.jsonl`
   and member sessions in `<session>/subagents/<name>/` (in-memory parent
@@ -245,11 +288,10 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   tail line in `team.jsonl` gets a trailing newline before new writes, and
   malformed lines are skipped (with a warning when UI is available).
 - **Session file safety**: Before reading or changing a member's session file
-  on disk (`tree` fallback, `rewind`, or `run` with `from`), the parent waits
-  until the member's process has exited, and nothing starts the member meanwhile.
-  While a rewind or fork is in flight, concurrent mutating actions on that
-  member (`abort`, `compact`, `switch`, `rewind`, or another `run` from it) are
-  rejected.
+  on disk (`tree` fallback, `rewind`, or `run` with `from` on a stopped
+  member), the parent waits until the member's process has exited, and nothing
+  starts the member meanwhile. A running member's session is read from its
+  process instead.
 - **Reopen, fork, and tree navigation**: Reopening a session restores members as
   `stopped`. On `session_start` and `session_tree`, the current branch receives
   missing messages to/from `main` (latest `10` in full, earlier ones counted in
@@ -259,7 +301,7 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
   until `main` runs again. Session shutdown aborts and terminates all running
   child processes.
 
-## 5. Development Checks
+## 5. Development checks
 
 `npm test` runs the suite on Pi `1.5.2` in Docker. For an existing local
 development installation, `PI_CLI=/path/to/cli.js bash test/local.sh` drives

@@ -3,7 +3,7 @@
  * to the main agent.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -78,6 +78,13 @@ interface Compaction {
 	wake: boolean;
 }
 
+/** A rewind queued for a running member's next safe point, or once its process exits if the run ends first. */
+interface QueuedRewind {
+	at: string;
+	message?: string;
+	wake: boolean;
+}
+
 interface Agent {
 	id: string;
 	cwd: string;
@@ -124,6 +131,8 @@ interface Agent {
 	ctxNoticed?: number;
 	/** A compaction at the running member's next safe point, or once its run's process exits if the run ends first. */
 	queued: Compaction | null;
+	/** A rewind at the running member's next safe point, or once its run's process exits if the run ends first. */
+	rewindAt: QueuedRewind | null;
 	/** The main agent's abort, at the running member's next safe point. */
 	stopAt: boolean;
 	/** The main agent's switch, at the running member's next safe point; `launchArgs` hold the new settings. */
@@ -152,8 +161,8 @@ interface Agent {
 	runArgs: string[];
 	/** A switch with when: now is stopping the run to start the next one, so the member counts as running throughout. */
 	restarting: boolean;
-	/** A rewind or fork from this member is in flight; no other mutating action runs on it meanwhile. */
-	moving: boolean;
+	/** An in-flight control call (`"switching"`, `"compacting"`, `"rewinding"`, `"forking"`) awaiting before it changes the member. */
+	control?: string;
 	waiters: Set<() => void>;
 	run?: Run;
 }
@@ -359,6 +368,11 @@ const waitExit = (run: Run, signal?: AbortSignal) => {
 	});
 };
 
+const rewindNotice = (at: string, message: string | undefined, wake: boolean) => {
+	const base = `[team] main rewound your session to entry ${at}; what came after it stays on another branch of your session. Files the dropped part changed in the working directory stay as they are.`;
+	return message !== undefined && !wake ? `${base}\n\nThe main agent's message:\n${message}` : base;
+};
+
 const moveTo = (session: SessionManager, at: string, owner: string, notice: string, teamId: string) => {
 	const target = session.getEntry(at);
 	if (!target) throw new Error(`entry ${at} is not in ${owner}'s session; see subagent tree`);
@@ -469,6 +483,7 @@ export default function setupParent(pi: ExtensionAPI) {
 	const pendingText = (agent: Agent) => {
 		if (agent.status !== "running") return "";
 		if (agent.stopAt) return " · stops at its next safe point";
+		if (agent.rewindAt) return ` · rewinds to entry ${agent.rewindAt.at} at its next safe point`;
 		if (agent.queued) return " · compacts at its next safe point";
 		if (agent.switchAt) return ` · switches to ${modelLabel(modelChoice(agent.launchArgs))} at its next safe point`;
 		return "";
@@ -478,14 +493,14 @@ export default function setupParent(pi: ExtensionAPI) {
 	const nextRun = (agent: Agent) => {
 		const pending = pendingText(agent);
 		if (pending) return pending;
-		if (!busy(agent) && !agent.queued) return "";
+		if (!busy(agent) && !agent.queued && !agent.rewindAt) return "";
 		const next = modelLabel(modelChoice(agent.launchArgs));
 		return next === modelLabel(modelChoice(agent.runArgs)) ? "" : ` · next run: ${next}`;
 	};
 
 	/** ` · only your direct message wakes it, 2 unread waiting` for a stopped member the main agent aborted; nothing wakes a retired one. */
 	const lockNote = (agent: Agent) => {
-		if (!agent.locked || busy(agent) || agent.queued || team.isRetired(agent.id)) return "";
+		if (!agent.locked || busy(agent) || agent.queued || agent.rewindAt || team.isRetired(agent.id)) return "";
 		const unread = team.unread(agent.id).length;
 		return ` · only your direct message wakes it${unread ? `, ${unread} unread waiting` : ""}`;
 	};
@@ -803,14 +818,18 @@ export default function setupParent(pi: ExtensionAPI) {
 		});
 
 	const team = createTeam(pi, {
-		isRunning: (name) => agents.get(name)?.status === "running" || Boolean(agents.get(name)?.restarting),
+		isRunning: (name) => {
+			const agent = agents.get(name);
+			return agent?.status === "running" || Boolean(agent?.restarting) || Boolean(agent?.rewindAt);
+		},
 		state: (name) => {
 			const agent = agents.get(name);
 			const status = agent?.status;
 			if (agent?.restarting) return "running";
 			if (status === "running" || status === "compacting") return status;
-			// From the end of the run until its process exits and the queued compaction starts, so no message wakes the member in between.
+			// From the end of the run until its process exits and the queued compaction or rewind runs, so no message wakes the member in between.
 			if (agent?.queued) return "compacting";
+			if (agent?.rewindAt) return "running";
 			const why = [status === "error" ? "error" : "", agent?.locked ? "only main wakes it" : ""].filter(Boolean).join("; ");
 			return why ? `stopped (${why})` : "stopped";
 		},
@@ -878,17 +897,11 @@ export default function setupParent(pi: ExtensionAPI) {
 	};
 
 	/**
-	 * At a running member's safe point, applies what the main agent asked: an abort ends the run there; a switch changes the run's model
-	 * and thinking level; a compaction, after any switch, stops the run there and continues it in the same process. Returns the reply
-	 * that stops it.
+	 * Before a running member's next model request, applies a pending switch to the run's model and thinking level; returns true when an
+	 * abort or rewind ends the run there instead.
 	 */
-	const atSafePoint = async (agent: Agent, run: Run): Promise<Reply | undefined> => {
-		if (agent.stopAt) {
-			agent.stopAt = false;
-			void run.stop(undefined, true);
-			return { ok: true, stop: true };
-		}
-		if (agent.switchAt) {
+	const beforeRequest = async (agent: Agent, run: Run) => {
+		if (agent.switchAt && !agent.stopAt && !agent.rewindAt) {
 			agent.switchAt = false;
 			const asked = modelChoice(agent.launchArgs);
 			const failed = await switchRun(agent, run);
@@ -900,12 +913,30 @@ export default function setupParent(pi: ExtensionAPI) {
 				notice(agent, `switched to ${agent.model}:${agent.thinking} at its safe point${fitted}.`);
 			}
 		}
+		// After the switch, so a stop or rewind accepted while it applied also ends the run here.
+		if (!agent.stopAt && !agent.rewindAt) return false;
+		agent.stopAt = false;
+		return true;
+	};
+
+	/**
+	 * At a running member's safe point, applies what the main agent asked: an abort ends the run there; a switch changes the run's model
+	 * and thinking level; a compaction, after any switch, stops the run there and continues it in the same process, where the same
+	 * check runs again before it goes on. Returns the reply that stops it.
+	 */
+	const atSafePoint = async (agent: Agent, run: Run): Promise<Reply | undefined> => {
+		if (await beforeRequest(agent, run)) {
+			void run.stop(undefined, true);
+			return { ok: true, stop: true };
+		}
 		if (agent.queued) {
 			const { instructions, message } = agent.queued;
 			agent.queued = null;
 			agent.noop = "";
-			// The prompt tells what the compaction did, so it is made once the compaction is over.
-			const resume = () => {
+			// The prompt tells what the compaction did, so it is made once the compaction is over; an abort or rewind accepted meanwhile ends the run instead.
+			const resume = async () => {
+				if (await beforeRequest(agent, run)) return undefined;
+				agent.resuming = false;
 				const what = agent.noop
 					? `The main agent asked to compact your context at this point of your run; Pi found nothing to compact (${agent.noop}).`
 					: "The main agent compacted your context at this point of your run.";
@@ -922,7 +953,15 @@ export default function setupParent(pi: ExtensionAPI) {
 	const answer = async (agent: Agent, request: Request, signal: AbortSignal): Promise<Reply> => {
 		if (shuttingDown) return { error: "the main agent's session is ending" };
 		if (request.op === "start") agent.greeted = true;
-		if (request.op === "inbox" && request.boundary && agent.run && agent.status === "running") {
+		if (request.op === "inbox" && request.boundary === "settle" && agent.run && agent.status === "running") {
+			const reply = await team.answer(agent.id, request, signal);
+			if (!("error" in reply) && reply.messages?.length) {
+				const stop = await atSafePoint(agent, agent.run);
+				if (stop) return stop;
+			}
+			return reply;
+		}
+		if (request.op === "inbox" && request.boundary === "turn" && agent.run && agent.status === "running") {
 			const stop = await atSafePoint(agent, agent.run);
 			// Messages the stopped run does not read stay unread, for the run that follows.
 			if (stop) return stop;
@@ -1035,8 +1074,8 @@ export default function setupParent(pi: ExtensionAPI) {
 			}
 			case "compaction_end": {
 				const { reason, result } = event;
+				// A safe point's compaction stays in progress until the run resumes.
 				const resuming = agent.resuming;
-				agent.resuming = false;
 				// The run's last model reply came before this compaction, which decides how the run ends.
 				if (resuming) agent.modelError = false;
 				const why = (event.errorMessage ?? "").replace(/^Compaction failed: /, "");
@@ -1142,9 +1181,49 @@ export default function setupParent(pi: ExtensionAPI) {
 		}
 	};
 
+	/** Dispatches any rewind, compaction, or wake waiting on `agent`'s process exit. */
+	const finishExit = (agent: Agent) => {
+		// A restart launches the next run itself, which reads the messages this run left unread.
+		if (busy(agent) || agent.restarting || shuttingDown) return;
+		const rewind = agent.rewindAt;
+		agent.rewindAt = null;
+		if (rewind && !team.isRetired(agent.id)) {
+			let reexposed: number[];
+			try {
+				const file = SessionManager.findById(agent.cwd, agent.id, agent.dir);
+				if (!file) throw new Error(`${agent.id} has no session yet`);
+				const session = SessionManager.open(file, agent.dir);
+				const before = new Set(team.unread(agent.id));
+				const leafId = moveTo(session, rewind.at, agent.id, rewindNotice(rewind.at, rewind.message, rewind.wake), team.id());
+				readBranch(agent);
+				reexposed = team.unread(agent.id).filter((seq) => !before.has(seq));
+				agent.contextTokens = undefined;
+				agent.ctxNoticed = undefined;
+				agent.compactedFrom = undefined;
+				notice(agent, `rewound to entry ${rewind.at} (leaf ${leafId ?? "root"}) at its safe point.`);
+			} catch (error) {
+				notice(agent, `could not rewind (${error instanceof Error ? error.message : String(error)})`);
+				team.afterRun(agent.id);
+				return;
+			}
+			if (rewind.message !== undefined && rewind.wake) {
+				agent.locked = false;
+				launch(agent, { type: "prompt", message: rewind.message }, MAIN);
+			} else {
+				team.afterRun(agent.id, reexposed);
+			}
+			return;
+		}
+		const queued = agent.queued;
+		agent.queued = null;
+		if (queued) compact(agent, queued);
+		else team.afterRun(agent.id);
+	};
+
 	/** Starts a run on `command` once the previous run's process has exited; the member counts as running or compacting at once. */
 	const launch = (agent: Agent, command: Launch, startedBy: string) => {
 		if (shuttingDown) throw new Error("the session is ending; no new subagent processes start");
+		if (team.isRetired(agent.id)) throw new Error(`${agent.id} is retired`);
 		// A finished result no one took yet, such as one an abort call still waits to return, would be lost to the reset.
 		if (!busy(agent) && agent.status !== "stopped") deliver(agent);
 		Object.assign(agent, {
@@ -1185,7 +1264,7 @@ export default function setupParent(pi: ExtensionAPI) {
 			// abort cancelled this launch, or a later one replaced it.
 			if (agent.launching !== launching) return;
 			agent.launching = null;
-			if (shuttingDown) return void (agent.status = "stopped");
+			if (shuttingDown || team.isRetired(agent.id)) return void (agent.status = "stopped");
 			const run = startRun({
 				cwd: agent.cwd,
 				args,
@@ -1198,16 +1277,11 @@ export default function setupParent(pi: ExtensionAPI) {
 			});
 			agent.run = run;
 			// After exit, so a tool call waiting on this run has taken its result before a wake starts the next run.
-			// A queued compaction comes first; the direct messages the run left unread are routed once it is over.
+			// A queued rewind or compaction comes first; the direct messages the run left unread are routed once it is over.
 			void run.exited.then(() => {
 				if (agent.run === run) agent.run = undefined;
 				readBranch(agent);
-				// A restart launches the next run itself, which reads the messages this run left unread.
-				if (busy(agent) || agent.restarting || shuttingDown) return;
-				const queued = agent.queued;
-				agent.queued = null;
-				if (queued) compact(agent, queued);
-				else team.afterRun(agent.id);
+				finishExit(agent);
 			});
 		};
 		if (agent.run) void agent.run.exited.then(start);
@@ -1228,6 +1302,7 @@ export default function setupParent(pi: ExtensionAPI) {
 		agent.waiters.add(hold);
 		try {
 			agent.queued = null;
+			agent.rewindAt = null;
 			agent.stopAt = false;
 			if (agent.launching) {
 				// A wake still waiting for the previous process to exit: it never starts.
@@ -1241,12 +1316,11 @@ export default function setupParent(pi: ExtensionAPI) {
 
 	/**
 	 * Stops a running member for a `when: now` call, as abort does; returns the stopped run's state, or undefined when the call was
-	 * cancelled, as with Esc, after which the member stays as after abort. Locked meanwhile, in case of that; counted as running until
-	 * the call starts the member again, so no message meanwhile wakes it or reaches the main agent as stuck.
+	 * cancelled, as with Esc, after which the member stays as after abort. Counted as running until the call starts the member again
+	 * (or until post-stop work finishes when `hold` is true), so no message meanwhile wakes it or reaches the main agent as stuck,
+	 * while a direct message from main still lifts an existing lock.
 	 */
 	const stopNow = async (agent: Agent, signal?: AbortSignal, hold = false): Promise<{ text: string; details?: object } | undefined> => {
-		const locked = agent.locked;
-		agent.locked = true;
 		agent.restarting = true;
 		let stopped: { text: string; details?: object } | undefined;
 		try {
@@ -1257,7 +1331,6 @@ export default function setupParent(pi: ExtensionAPI) {
 				agent.locked = true;
 				return undefined;
 			}
-			agent.locked = locked;
 			const state = consume(agent);
 			stopped = { text: `${state.text}\n\n`, details: state.details };
 			return stopped;
@@ -1298,6 +1371,7 @@ export default function setupParent(pi: ExtensionAPI) {
 			noop: "",
 			instructed: false,
 			queued: null,
+			rewindAt: null,
 			stopAt: false,
 			switchAt: false,
 			resuming: false,
@@ -1309,7 +1383,6 @@ export default function setupParent(pi: ExtensionAPI) {
 			launching: null,
 			runArgs: launchArgs,
 			restarting: false,
-			moving: false,
 			waiters: new Set(),
 		};
 		agents.set(id, agent);
@@ -1317,26 +1390,32 @@ export default function setupParent(pi: ExtensionAPI) {
 	};
 
 	const create = async (params: Params, ctx: ExtensionContext, signal?: AbortSignal) => {
-		if (!params.name) throw new Error("run requires name: the new member's name");
+		const name = params.name;
+		if (!name) throw new Error("run requires name: the new member's name");
 		if (!params.message) throw new Error("run requires message");
-		team.checkHire(params.name, params.description ?? "");
+		team.checkHire(name, params.description ?? "");
 		const from = params.from !== undefined ? params.from.trim() : undefined;
 		if (params.from !== undefined && !from) throw new Error("from must be a member name or main");
 		const explicitAt = params.at !== undefined ? params.at.trim() : undefined;
 		if (params.at !== undefined && !explicitAt) throw new Error("at must be an entry id");
+
+		const checkForkSource = (src: Agent) => {
+			if (src.control) throw new Error(`${src.id} is ${src.control}; try again once that call returns`);
+			if (src.launching) throw new Error(`${src.id} is launching; fork from it once it has started`);
+		};
 
 		let source: Agent | undefined;
 		let defaultAt: string | null = null;
 		let mainSourceFile: string | undefined;
 		let baseCwd = ".";
 		let defaultArgs: string[] = [];
-		let modelArgs: string[];
+		let modelArgs: string[] = [];
+		let sourceChoice: ReturnType<typeof modelChoice> | undefined;
 
 		if (!from || from === MAIN) {
 			if (from === MAIN) {
 				mainSourceFile = ctx.sessionManager.getSessionFile();
 				if (!mainSourceFile || !existsSync(mainSourceFile)) throw new Error("the main session has no session file yet");
-				if (explicitAt && !ctx.sessionManager.getEntry(explicitAt)) throw new Error(`entry ${explicitAt} is not in ${MAIN}'s session; see subagent tree`);
 				const branch = ctx.sessionManager.getBranch();
 				const assistant = branch.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
 				defaultAt = assistant ? assistant.parentId : ctx.sessionManager.getLeafId();
@@ -1346,17 +1425,11 @@ export default function setupParent(pi: ExtensionAPI) {
 		} else {
 			source = agents.get(from);
 			if (!source) throw new Error(`Unknown subagent name: ${from}. Known: ${[...agents.keys()].join(", ") || "none"}`);
-			if (source.moving) throw new Error(`${source.id} is being rewound or forked; try again once that call returns`);
-			if (busy(source) || Boolean(source.queued) || Boolean(source.launching) || source.restarting) {
-				const state = source.status === "running" || source.restarting ? "running" : "compacting";
-				throw new Error(`${source.id} is ${state}; fork from it once it has stopped`);
-			}
-			const choice = modelChoice(source.launchArgs);
+			checkForkSource(source);
+			sourceChoice = modelChoice(source.launchArgs);
 			baseCwd = source.cwd;
-			defaultArgs = choice.args;
-			modelArgs = params.model
-				? ["--model", params.model]
-				: [...(choice.model ? ["--model", choice.model] : []), ...(choice.thinking ? ["--thinking", choice.thinking] : [])];
+			defaultArgs = sourceChoice.args;
+			if (params.model) modelArgs = ["--model", params.model];
 		}
 
 		const cwd = resolve(ctx.cwd, params.cwd ?? baseCwd);
@@ -1366,67 +1439,127 @@ export default function setupParent(pi: ExtensionAPI) {
 		if (owned) throw new Error(`args must not include ${owned}; the extension sets the mode, session, model, and thinking level (use the model parameter)`);
 		if (removesTool(args, "team")) throw new Error("these args remove the team tool, which every member needs");
 
-		const dir = join(sessionBase(ctx), "subagents", params.name);
-		const launchArgs = ["--session-dir", dir, "--session-id", params.name, ...modelArgs, ...args];
+		const dir = join(sessionBase(ctx), "subagents", name);
+		const makeLaunchArgs = (mArgs: string[]) => ["--session-dir", dir, "--session-id", name, ...mArgs, ...args];
 		if (!from) {
-			const joined = team.hire(params.name, params.description ?? "", cwd, launchArgs);
+			const launchArgs = makeLaunchArgs(modelArgs);
+			const joined = team.hire(name, params.description ?? "", cwd, launchArgs);
 			mkdirSync(dir, { recursive: true });
-			const agent = register(params.name, cwd, dir, launchArgs, "running");
+			const agent = register(name, cwd, dir, launchArgs, "running");
 			// A new member starts with an empty context, so its first reply already counts toward notices.
 			agent.ctxNoticed = 0;
 			launch(agent, { type: "prompt", message: params.message as string }, MAIN);
 			return { agent, joined };
 		}
 
-		const hadRun = Boolean(source?.run);
-		if (source) {
-			source.moving = true;
-			source.restarting = true;
-		}
-		let joined: Record<string, unknown>;
-		try {
-			while (source?.run && !signal?.aborted) await waitExit(source.run, signal);
-			if (signal?.aborted) throw new Error("cancelled");
-			team.checkHire(params.name, params.description ?? "");
-			if (shuttingDown) throw new Error("the session is ending; no new subagent processes start");
-			const sourceFile = from === MAIN ? (mainSourceFile as string) : SessionManager.findById((source as Agent).cwd, (source as Agent).id, (source as Agent).dir);
-			if (!sourceFile) throw new Error(`${from} has no session yet`);
-			if (from !== MAIN) {
-				const sourceSession = SessionManager.open(sourceFile, (source as Agent).dir);
-				if (explicitAt && !sourceSession.getEntry(explicitAt)) throw new Error(`entry ${explicitAt} is not in ${from}'s session; see subagent tree`);
-				defaultAt = sourceSession.getLeafId();
+		type Snapshot = { entries: SessionEntry[]; leafId: string | null; sessionFile: string };
+		let snapshot: Snapshot | undefined;
+		if (from === MAIN) {
+			snapshot = { entries: ctx.sessionManager.getEntries(), leafId: ctx.sessionManager.getLeafId(), sessionFile: mainSourceFile as string };
+		} else {
+			const src = source as Agent;
+			while (busy(src) && src.run && !signal?.aborted) {
+				checkForkSource(src);
+				const run = src.run;
+				const [entriesRes, stateRes] = await Promise.all([run.command({ type: "get_entries" }, signal), run.command({ type: "get_state" }, signal)]);
+				if (signal?.aborted) throw new Error("cancelled");
+				team.checkHire(name, params.description ?? "");
+				if (entriesRes.success && stateRes.success) {
+					if (!stateRes.data?.sessionFile) throw new Error(`${from} has no session yet`);
+					snapshot = {
+						entries: (entriesRes.data?.entries ?? []) as SessionEntry[],
+						leafId: (entriesRes.data?.leafId ?? null) as string | null,
+						sessionFile: String(stateRes.data.sessionFile),
+					};
+					break;
+				}
+				const ended = entriesRes.error === "the run ended" || stateRes.error === "the run ended";
+				if (!ended) throw new Error(entriesRes.error ?? stateRes.error ?? "snapshot failed");
+				await waitExit(run, signal);
+				if (signal?.aborted) throw new Error("cancelled");
+				team.checkHire(name, params.description ?? "");
 			}
+			if (!snapshot) {
+				checkForkSource(src);
+				const hadRun = Boolean(src.run);
+				src.control = "forking";
+				src.restarting = true;
+				try {
+					while (src.run && !signal?.aborted) {
+						await waitExit(src.run, signal);
+						if (signal?.aborted) throw new Error("cancelled");
+						team.checkHire(name, params.description ?? "");
+					}
+					if (signal?.aborted) throw new Error("cancelled");
+					const sourceFile = SessionManager.findById(src.cwd, src.id, src.dir);
+					if (!sourceFile) throw new Error(`${from} has no session yet`);
+					const sourceSession = SessionManager.open(sourceFile, src.dir);
+					snapshot = { entries: sourceSession.getEntries(), leafId: sourceSession.getLeafId(), sessionFile: sourceFile };
+				} finally {
+					src.control = undefined;
+					src.restarting = false;
+					if (hadRun && !src.run) finishExit(src);
+				}
+			}
+		}
 
-			const dirExisted = existsSync(dir);
-			let forkedFile: string | undefined;
+		if (signal?.aborted) throw new Error("cancelled");
+		team.checkHire(name, params.description ?? "");
+		if (shuttingDown) throw new Error("the session is ending; no new subagent processes start");
+		if (explicitAt && !snapshot.entries.some((entry) => entry.id === explicitAt)) throw new Error(`entry ${explicitAt} is not in ${from}'s session; see subagent tree`);
+
+		let launchArgs = makeLaunchArgs(modelArgs);
+		if (from !== MAIN && !params.model) {
+			const preview = SessionManager.inMemory(cwd, undefined, snapshot.entries);
+			if (snapshot.leafId === null) preview.resetLeaf();
+			else preview.branch(snapshot.leafId);
+			const effective = preview.buildSessionContext();
+			const hasThinking = preview.getBranch().some((entry) => entry.type === "thinking_level_change");
+			const model = effective.model ? `${effective.model.provider}/${effective.model.modelId}` : sourceChoice?.model;
+			const thinking = hasThinking ? effective.thinkingLevel : sourceChoice?.thinking;
+			launchArgs = makeLaunchArgs([...(model ? ["--model", model] : []), ...(thinking ? ["--thinking", thinking] : [])]);
+		}
+
+		let joined: Record<string, unknown>;
+		const dirExisted = existsSync(dir);
+		let forkedFile: string | undefined;
+		try {
+			const header = SessionManager.inMemory(cwd, { id: name, parentSession: snapshot.sessionFile }).getHeader()!;
+			const fileTimestamp = header.timestamp.replace(/[:.]/g, "-");
+			const targetFile = join(dir, `${fileTimestamp}_${name}.jsonl`);
+			mkdirSync(dir, { recursive: true });
+			const fd = openSync(targetFile, "wx");
+			forkedFile = targetFile;
 			try {
-				const forked = SessionManager.forkFrom(sourceFile, cwd, dir, { id: params.name });
-				forkedFile = forked.getSessionFile();
-				const at = explicitAt ?? defaultAt;
-				const label = from === MAIN ? "the main agent" : from;
-				const possessive = from === MAIN ? "the main agent's" : `${from}'s`;
-				const notice = `[team] This session was forked from ${label} at entry ${at ?? "root"}. The conversation above is ${possessive}; you are ${params.name}, a new member, and its team messages were addressed to ${label}.`;
+				writeFileSync(fd, [header, ...snapshot.entries].map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+			} finally {
+				closeSync(fd);
+			}
+			const forked = SessionManager.open(forkedFile, dir);
+			const at = explicitAt ?? (from === MAIN ? defaultAt : snapshot.leafId);
+			const label = from === MAIN ? "the main agent" : from;
+			const possessive = from === MAIN ? "the main agent's" : `${from}'s`;
+			const notice = `[team] This session was forked from ${label} at entry ${at ?? "root"}. The conversation above is ${possessive}; you are ${name}, a new member, and its team messages were addressed to ${label}.`;
+			if (explicitAt !== undefined || from === MAIN) {
 				if (at === null) {
 					forked.resetLeaf();
 					forked.appendCustomMessageEntry(TEAM_MESSAGE, `${notice}\n\n`, true, { team: team.id(), from: MAIN });
 				} else {
-					moveTo(forked, at, from, notice, team.id());
+					moveTo(forked, at as string, from, notice, team.id());
 				}
-				joined = team.hire(params.name, params.description ?? "", cwd, launchArgs);
-			} catch (error) {
-				if (forkedFile) rmSync(forkedFile, { force: true });
-				if (!dirExisted) rmSync(dir, { recursive: true, force: true });
-				throw error;
+			} else {
+				if (snapshot.leafId === null) forked.resetLeaf();
+				else forked.branch(snapshot.leafId);
+				forked.appendCustomMessageEntry(TEAM_MESSAGE, `${notice}\n\n`, true, { team: team.id(), from: MAIN });
 			}
-		} finally {
-			if (source) {
-				source.moving = false;
-				source.restarting = false;
-				if (hadRun && !source.run && !busy(source) && !source.queued && !shuttingDown) team.afterRun(source.id);
-			}
+			joined = team.hire(name, params.description ?? "", cwd, launchArgs);
+		} catch (error) {
+			if (forkedFile) rmSync(forkedFile, { force: true });
+			if (!dirExisted) rmSync(dir, { recursive: true, force: true });
+			throw error;
 		}
 
-		const agent = register(params.name, cwd, dir, launchArgs, "running");
+		const agent = register(name, cwd, dir, launchArgs, "running");
 		readBranch(agent);
 		launch(agent, { type: "prompt", message: params.message as string }, MAIN);
 		return { agent, joined };
@@ -1449,7 +1582,7 @@ export default function setupParent(pi: ExtensionAPI) {
 		from: Type.Optional(
 			Type.String({
 				description:
-					'run: stopped member name (retired allowed) or "main" to fork from. A member source defaults cwd, model/thinking, and args to its current settings; "main" uses yours with no args. Overridden by this call.',
+					'run: member name (retired allowed) or "main" to fork from; a running member keeps running. A member source defaults cwd and args to its own, and model/thinking to those its session uses; "main" uses yours with no args. Overridden by this call.',
 			}),
 		),
 		message: Type.Optional(
@@ -1477,14 +1610,14 @@ export default function setupParent(pi: ExtensionAPI) {
 		model: Type.Optional(
 			Type.String({
 				description:
-					"run: Pi model pattern, provider/id[:thinking]. Default: the source member's current model and thinking when from names a member, otherwise yours. switch: the member's new model, in the same form.",
+					"run: Pi model pattern, provider/id[:thinking]. Default: the model and thinking the source member's session uses when from names a member, otherwise yours. switch: the member's new model, in the same form.",
 			}),
 		),
 		thinking: Type.Optional(Type.String({ description: "switch: a Pi thinking level: off, minimal, low, medium, high, xhigh, or max." })),
 		when: Type.Optional(
 			StringEnum(["now", "next"] as const, {
 				description:
-					"abort, compact, switch on a running member: next (default) acts at its next safe point, once its current tool calls finish and before its next model request; now interrupts it at once. rewind on a busy member requires now. A stopped member ignores it.",
+					"abort, compact, switch, rewind on a running member: next (default) acts at its next safe point, once its current tool calls finish and before its next model request; now interrupts it at once. rewind on a member that is compacting or has a compaction queued requires now. A stopped member ignores it.",
 			}),
 		),
 		retire: Type.Optional(
@@ -1502,7 +1635,7 @@ export default function setupParent(pi: ExtensionAPI) {
 			Type.Integer({
 				minimum: 0,
 				maximum: MAX_WAIT_MS,
-				description: `run, status with name, compact, rewind with message and wake true, switch with message: wait up to this long; 0 returns at once while the member keeps running. Default ${DEFAULT_WAIT_MS}.`,
+				description: `run, status with name, compact, rewind with message and wake true (a queued rewind returns at once), switch with message: wait up to this long; 0 returns at once while the member keeps running. Default ${DEFAULT_WAIT_MS}.`,
 			}),
 		),
 	}, { additionalProperties: false });
@@ -1529,13 +1662,13 @@ export default function setupParent(pi: ExtensionAPI) {
 		label: "Subagent",
 		description: [
 			"Delegate work to a Pi subagent: a separate Pi process with its own session that loads tools, extensions, skills, and MCP servers like a normal Pi launch.",
-			`run hires a named team member, announces it on the board, and starts it on message; its description is the role the team roster shows, at most ${DESCRIPTION_CHARS} characters (a longer one fails). With from, run forks a stopped member's session (retired allowed) or "main" at the requested entry (default: the source's leaf, or before this call for "main"). A member source defaults cwd, model/thinking, and args to its current settings; "main" uses your cwd and model/thinking with no args unless overridden. The other actions name the member with name. status with name reports progress or the result; without name it lists subagents at once (to wait for whichever member finishes first, use team wait). abort stops a member's run or compaction, if any, and cancels a queued compaction; a member you aborted wakes only for your direct message, and its status says so. retire (required with abort): true also removes the member from the team, whether it runs or not; retire members you will not use again. A retired member's name is not reused, and status with its name still shows its last result.`,
-			"A running member's safe point comes once its current tool calls finish, before its next model request. abort, compact, and switch act on a running member at its next safe point and return at once; when: now interrupts it at once instead, even in the middle of a tool call. A member waiting in team wait returns from it early to reach its safe point.",
+			`run hires a named team member, announces it on the board, and starts it on message; its description is the role the team roster shows, at most ${DESCRIPTION_CHARS} characters (a longer one fails). With from, run forks a member's session (retired allowed) or "main" at the requested entry (default: the source's leaf, or before this call for "main"); a running member keeps running, and the fork gets its conversation as saved so far, without a reply still in progress. A member source defaults cwd and args to its own and model/thinking to those its session uses; "main" uses your cwd and model/thinking with no args unless overridden. The other actions name the member with name. status with name reports progress or the result; without name it lists subagents at once (to wait for whichever member finishes first, use team wait). abort stops a member's run or compaction, if any, and cancels a queued compaction or rewind; a member you aborted wakes only for your direct message, and its status says so. retire (required with abort): true also removes the member from the team, whether it runs or not; retire members you will not use again. A retired member's name is not reused, and status with its name still shows its last result.`,
+			"A running member's safe point comes once its current tool calls finish, before its next model request, including when new messages would continue a finished turn. abort, compact, switch, and rewind act on a running member at its next safe point and return at once; when: now interrupts it at once instead, even in the middle of a tool call. A member waiting in team wait returns from it early to reach its safe point. While a compact or switch with when: now stops a member and starts its compaction or next run, while a rewind call runs, and while a fork copies a stopped member's conversation, abort, compact, switch, rewind, and run with from naming that member fail; status and tree still work.",
 			"Two ways to give work: a fresh member with a self-contained message suits a different domain or a new task; a stopped member, compacted with instructions that keep what helps and then messaged, suits continuing its work, or similar work its earlier context helps with.",
 			"compact compacts a member's context; instructions go to the compaction that runs as Pi's custom instructions, and how they shape the summary depends on that compaction. Pi compacts a running member by itself at its compact point, a Pi setting; status lines show ctx: the member's context tokens against that point, and a notice tells you each time a member passes another 10% of it. Compact a member yourself when it is past about 60% of its compact point and is about to take a new or unrelated task, or holds much that the next task does not need. A running member compacts at its next safe point and then continues its run, reading message if you give one; if its run ends first, it compacts afterwards as a stopped member does. A stopped member compacts at once: with message and wake true (the default), it then runs on message as if you sent it; with wake false, message is written word for word into its context after the summary, marked as yours, and the member stays stopped until something wakes it; use it for what the member's next task needs word for word, without starting that task. Without message or with wake false, a result you did not wait for arrives without starting a turn, unless your message could not be written. when: now stops a running member at once and compacts it as a stopped member.",
 			"switch moves a member to another model or thinking level; it keeps its name, session, and context. A running member switches at its next safe point and continues its run; a member in a compaction run, and a stopped one, use the new settings from their next run, and a stopped member with message runs on them at once. With message, a busy member needs when: now, which stops it at once and runs it on message with the new settings in the same call. A new model starts without the prompt cache, so its next request pays full input price for the whole context; compact first when the context is large.",
-			"tree shows a member's session tree with entry ids (works for retired members too): * marks the current branch and @ the leaf. rewind moves a member's session leaf to the requested entry (before a user or custom_message entry, or on any other entry) and appends a team move notice; its context use is unknown until its next reply, and direct messages held only on the abandoned branch become unread again. A busy member rejects rewind unless when: \"now\" stops it first. With message and wake true (the default), the member runs from the rewound point; with wake false, message stays in the notice and the member keeps its stopped state and lock.",
-			`run, status with name, compact, rewind with message and wake true, and switch with message wait up to waitMs (default ${DEFAULT_WAIT_MS}, max ${MAX_WAIT_MS}) and return the result if it finishes in time, otherwise its progress while it keeps running. To wait longer, call status again; each wait of up to ${MAX_WAIT_MS / 60_000} minutes keeps the prompt cache warm. Or end your turn: every result and message for you starts your next turn, and notices that start none arrive with it. When members changed since you last saw them, results end with a Team footer about it.`,
+			"tree shows a member's session tree with entry ids (works for retired members too): * marks the current branch and @ the leaf. rewind moves a member's session leaf to the requested entry (before a user or custom_message entry, or on any other entry) and appends a team move notice; its context use is unknown until its next reply, and direct messages held only on the abandoned branch become unread again. A running member rewinds at its next safe point: its run stops there, and the move applies once its process has exited, also if the run ends first; when: \"now\" stops it at once instead, and a member that is compacting or has a compaction queued requires it. With message and wake true (the default), the member runs from the rewound point; with wake false, message stays in the notice and the member keeps its stopped state and lock.",
+			`run, status with name, compact, rewind with message and wake true unless queued, and switch with message wait up to waitMs (default ${DEFAULT_WAIT_MS}, max ${MAX_WAIT_MS}) and return the result if it finishes in time, otherwise its progress while it keeps running. To wait longer, call status again; each wait of up to ${MAX_WAIT_MS / 60_000} minutes keeps the prompt cache warm. Or end your turn: every result and message for you starts your next turn, and notices that start none arrive with it. When members changed since you last saw them, results end with a Team footer about it.`,
 			"Members talk with you and each other through the team tool. A member starts with an empty conversation unless forked with from, so put the context it needs in message. A direct team message to a stopped member wakes it in its own session. A run woken by a member's message sends its final reply to that member, or to you when that member has stopped.",
 			"args are Pi command-line options: read docs/cli.md in the Pi documentation listed in your system prompt, or run `pi --help`. Session, mode, model, provider, and thinking flags are set by this tool.",
 			"Progress showing no active tool and an old last event suggests a stall. Subagents cannot delegate further and end with this session.",
@@ -1578,12 +1711,15 @@ export default function setupParent(pi: ExtensionAPI) {
 			const agent = agents.get(params.name ?? "");
 			if (!agent) throw new Error(`Unknown subagent name: ${params.name}. Known: ${[...agents.keys()].join(", ") || "none"}`);
 			if (params.action === "tree") {
+				if (signal?.aborted) throw new Error("cancelled");
 				while (agent.run) {
 					const run = agent.run;
-					const response = await run.command({ type: "get_tree" });
+					const response = await run.command({ type: "get_tree" }, signal);
+					if (signal?.aborted) throw new Error("cancelled");
 					if (response.success) return plain(formatTree(agent.id, response.data.tree as SessionTreeNode[], (response.data.leafId ?? null) as string | null));
 					if (response.error !== "the run ended") throw new Error(response.error ?? "get_tree failed");
-					await run.exited;
+					await waitExit(run, signal);
+					if (signal?.aborted) throw new Error("cancelled");
 				}
 				const file = SessionManager.findById(agent.cwd, agent.id, agent.dir);
 				if (!file) return plain(`${agent.id} has no session yet.`);
@@ -1592,7 +1728,7 @@ export default function setupParent(pi: ExtensionAPI) {
 			}
 			if (params.action !== "status" && team.isRetired(agent.id)) throw new Error(`${agent.id} is retired`);
 			if (params.action === "status") return result(agent, undefined, "", await waitFor(agent, waitMs, signal, true));
-			if (agent.moving) throw new Error(`${agent.id} is being rewound or forked; try again once that call returns`);
+			if (agent.control) throw new Error(`${agent.id} is ${agent.control}; try again once that call returns`);
 			const doneStopped = (lead: string, stopped?: { text: string; details?: object }) => {
 				if (!stopped) return result(agent, undefined, lead);
 				if (stopped.details) pi.appendEntry(SEEN_ENTRY, stopped.details);
@@ -1607,8 +1743,9 @@ export default function setupParent(pi: ExtensionAPI) {
 				}
 				const wake = params.wake ?? true;
 				if (!wake && !params.message) throw new Error("compact with wake: false requires message, which the member finds in its context after the summary");
-				if (agent.status === "compacting" || agent.queued) throw new Error(`${agent.id} is already compacting or has a compaction queued`);
+				if (agent.status === "compacting" || agent.queued || agent.resuming) throw new Error(`${agent.id} is already compacting or has a compaction queued`);
 				if (agent.stopAt) throw new Error(`${agent.id} stops at its next safe point; compact it once it has stopped`);
+				if (agent.rewindAt) throw new Error(`${agent.id} already has a rewind queued`);
 				const request = { instructions, message: params.message || undefined, wake };
 				let stopped = "";
 				if (agent.status === "running") {
@@ -1618,9 +1755,16 @@ export default function setupParent(pi: ExtensionAPI) {
 						const reads = request.message ? ", reading your message" : "";
 						return plain(`${header(agent)}\n\nIt compacts at ${safePoint}, then continues its run${reads}. If its run ends first, it compacts afterwards.${footer(agent)}`);
 					}
-					const state = await stopNow(agent, signal);
-					if (state === undefined) return result(agent, undefined, `${agent.id}: the call was cancelled, so it stopped without compacting.\n\n`);
-					stopped = state.text;
+					agent.control = "compacting";
+					try {
+						const state = await stopNow(agent, signal);
+						if (state === undefined) return result(agent, undefined, `${agent.id}: the call was cancelled, so it stopped without compacting.\n\n`);
+						stopped = state.text;
+						compact(agent, request);
+					} finally {
+						agent.control = undefined;
+					}
+					return result(agent, undefined, stopped, await waitFor(agent, waitMs, signal, true));
 				}
 				compact(agent, request);
 				return result(agent, undefined, stopped, await waitFor(agent, waitMs, signal, true));
@@ -1631,66 +1775,124 @@ export default function setupParent(pi: ExtensionAPI) {
 				const wake = params.wake ?? true;
 				const message = params.message || undefined;
 				if (!wake && message === undefined) throw new Error("rewind with wake: false requires message, which the member finds in the rewind notice");
-				if (agent.restarting) throw new Error(`${agent.id} is already stopping or rewinding`);
+				if (agent.rewindAt) throw new Error(`${agent.id} already has a rewind queued`);
 				const occupied = busy(agent) || Boolean(agent.queued) || Boolean(agent.launching);
-				if (occupied && params.when !== "now") {
-					const state = agent.status === "running" ? "running" : "compacting";
-					throw new Error(`${agent.id} is ${state}; rewind with when: now stops it first`);
+				if (params.when !== "now") {
+					if (agent.stopAt) throw new Error(`${agent.id} already has a stop queued`);
+					if (agent.queued) throw new Error(`${agent.id} already has a compaction queued; rewind with when: now stops it first`);
+					if (agent.status === "compacting") throw new Error(`${agent.id} is compacting; rewind with when: now stops it first`);
 				}
-				let stopped: { text: string; details?: object } | undefined;
-				let leafId: string | null = null;
-				let aborted = false;
-				let cancelledInStop = false;
-				agent.moving = true;
+				agent.control = "rewinding";
 				try {
-					if (occupied) {
-						stopped = await stopNow(agent, signal, true);
-						if (!stopped) cancelledInStop = true;
-					} else {
-						agent.restarting = true;
-					}
-					if (!cancelledInStop) {
-						while (agent.run && !signal?.aborted) await waitExit(agent.run, signal);
-						if (signal?.aborted) {
-							aborted = true;
-							agent.locked = true;
-						} else {
+					let stopped: { text: string; details?: object } | undefined;
+					let leafId: string | null = null;
+					let reexposed: number[] | undefined;
+					let aborted = false;
+					let cancelledInStop = false;
+					let tookOver = false;
+					let launched = false;
+					let queued = false;
+					try {
+						if (!occupied) {
+							// Hold restarting before waiting on an exiting process so no DM wakes the member mid-check.
+							tookOver = true;
+							agent.restarting = true;
+						}
+						let checkedLive = false;
+						while (agent.run) {
+							const run = agent.run;
+							const response = await run.command({ type: "get_entries" }, signal);
+							if (signal?.aborted) throw new Error("cancelled");
+							if (response.success) {
+								const entries = (response.data?.entries ?? []) as SessionEntry[];
+								if (!entries.some((e) => e.id === at)) throw new Error(`entry ${at} is not in ${agent.id}'s session; see subagent tree`);
+								checkedLive = true;
+								break;
+							}
+							if (response.error !== "the run ended") throw new Error(response.error ?? "get_entries failed");
+							await waitExit(run, signal);
+							if (signal?.aborted) throw new Error("cancelled");
+						}
+						if (!checkedLive) {
 							const file = SessionManager.findById(agent.cwd, agent.id, agent.dir);
 							if (!file) throw new Error(`${agent.id} has no session yet`);
-							const session = SessionManager.open(file, agent.dir);
-							const base = `[team] main rewound your session to entry ${at}; what came after it stays on another branch of your session.`;
-							const note = message !== undefined && !wake ? `${base}\n\nThe main agent's message:\n${message}` : base;
-							leafId = moveTo(session, at, agent.id, note, team.id());
-							readBranch(agent);
-							agent.contextTokens = undefined;
-							agent.ctxNoticed = undefined;
-							agent.compactedFrom = undefined;
+							if (!SessionManager.open(file, agent.dir).getEntry(at)) throw new Error(`entry ${at} is not in ${agent.id}'s session; see subagent tree`);
+						}
+						if (params.when !== "now" && agent.status === "running") {
+							agent.rewindAt = { at, message, wake };
+							team.interrupt(agent.id);
+							queued = true;
+						} else {
+							const busyNow = busy(agent) || Boolean(agent.queued) || Boolean(agent.launching);
+							tookOver = true;
+							if (busyNow) {
+								stopped = await stopNow(agent, signal, true);
+								if (!stopped) cancelledInStop = true;
+							} else {
+								agent.restarting = true;
+							}
+							if (!cancelledInStop) {
+								while (agent.run && !signal?.aborted) await waitExit(agent.run, signal);
+								if (signal?.aborted) {
+									aborted = true;
+									agent.locked = true;
+								} else {
+									const file = SessionManager.findById(agent.cwd, agent.id, agent.dir);
+									if (!file) throw new Error(`${agent.id} has no session yet`);
+									const session = SessionManager.open(file, agent.dir);
+									readBranch(agent);
+									const before = new Set(team.unread(agent.id));
+									leafId = moveTo(session, at, agent.id, rewindNotice(at, message, wake), team.id());
+									readBranch(agent);
+									reexposed = team.unread(agent.id).filter((seq) => !before.has(seq));
+									agent.contextTokens = undefined;
+									agent.ctxNoticed = undefined;
+									agent.compactedFrom = undefined;
+									if (message !== undefined && wake) {
+										agent.restarting = false;
+										agent.locked = false;
+										launch(agent, { type: "prompt", message }, MAIN);
+										launched = true;
+									}
+								}
+							}
+						}
+					} catch (error) {
+						if (stopped) {
+							if (stopped.details) pi.appendEntry(SEEN_ENTRY, stopped.details);
+							const why = error instanceof Error ? error.message : String(error);
+							throw new Error(`${why}\n\n${stopped.text.trimEnd()}`);
+						}
+						throw error;
+					} finally {
+						agent.restarting = false;
+						if (tookOver && !cancelledInStop && !launched && !queued && !agent.run && !busy(agent) && !agent.queued && !shuttingDown) {
+							team.afterRun(agent.id, reexposed);
 						}
 					}
+					if (queued) return plain(`${header(agent)}\n\nIt rewinds to entry ${at} at ${safePoint}; its result arrives then.${footer(agent)}`);
+					if (cancelledInStop || aborted) return doneStopped(`${agent.id}: the call was cancelled, so it stopped without rewinding.\n\n`, stopped);
+					const rewound = `${agent.id} rewound to entry ${at} (leaf ${leafId ?? "root"}).\n\n`;
+					if (launched) {
+						if (stopped?.details) pi.appendEntry(SEEN_ENTRY, stopped.details);
+						return result(agent, undefined, rewound + (stopped?.text ?? ""), await waitFor(agent, waitMs, signal, true));
+					}
+					return doneStopped(rewound, stopped);
 				} finally {
-					agent.moving = false;
-					agent.restarting = false;
-					if (aborted && !agent.run) team.afterRun(agent.id);
+					agent.control = undefined;
 				}
-				if (cancelledInStop || aborted) return doneStopped(`${agent.id}: the call was cancelled, so it stopped without rewinding.\n\n`, stopped);
-				const rewound = `${agent.id} rewound to entry ${at} (leaf ${leafId ?? "root"}).\n\n`;
-				if (message !== undefined && wake) {
-					agent.locked = false;
-					launch(agent, { type: "prompt", message }, MAIN);
-					return result(agent, undefined, rewound + (stopped?.text ?? ""), await waitFor(agent, waitMs, signal, true));
-				}
-				return doneStopped(rewound, stopped);
 			}
 			if (params.action === "switch") {
 				const pattern = params.model?.trim() || undefined;
 				const level = params.thinking?.trim() || undefined;
 				if (!pattern && !level) throw new Error("switch requires model or thinking");
-				const occupied = busy(agent) || Boolean(agent.queued);
-				const state = agent.status === "running" ? "running" : "compacting";
+				const occupied = busy(agent) || Boolean(agent.queued) || Boolean(agent.rewindAt);
+				const state = agent.status === "running" || agent.rewindAt ? "running" : "compacting";
 				const now = occupied && params.when === "now";
 				if (now && !params.message) throw new Error("switch with when: now requires message, the task the member runs on the new settings");
 				// A run on message would replace the current run, or drop a queued compaction.
 				if (occupied && !now && params.message) throw new Error(`${agent.id} is ${state}; with message, switch requires when: now, which stops it first`);
+				if (agent.rewindAt && params.message) throw new Error(`${agent.id} already has a rewind queued`);
 				const configured = modelChoice(agent.launchArgs);
 				const ran = modelChoice(agent.runArgs);
 				const asked = pattern ? withLevel(pattern) : undefined;
@@ -1721,11 +1923,20 @@ export default function setupParent(pi: ExtensionAPI) {
 				}
 				let stopped = "";
 				if (now) {
-					const state = await stopNow(agent, signal);
-					if (state === undefined) {
-						return result(agent, undefined, `${agent.id} now runs on ${target} from its next run (was ${was()}).${cache} The call was cancelled, so it stopped without running on message.\n\n`);
+					agent.control = "switching";
+					try {
+						const state = await stopNow(agent, signal);
+						if (state === undefined) {
+							return result(agent, undefined, `${agent.id} now runs on ${target} from its next run (was ${was()}).${cache} The call was cancelled, so it stopped without running on message.\n\n`);
+						}
+						stopped = state.text;
+						agent.locked = false;
+						launch(agent, { type: "prompt", message: params.message }, MAIN);
+					} finally {
+						agent.control = undefined;
 					}
-					stopped = state.text;
+					const line = `${agent.id} now runs on ${target} (was ${was()}).${cache}\n\n`;
+					return result(agent, undefined, line + stopped, await waitFor(agent, waitMs, signal, true));
 				}
 				const line = `${agent.id} now runs on ${target} (was ${was()}).${cache}\n\n`;
 				// As the main agent's task, the run unlocks the member.
@@ -1745,8 +1956,9 @@ export default function setupParent(pi: ExtensionAPI) {
 				return `${agent.id} is retired: it left the team; its session and final.md stay.${left}\n\n`;
 			};
 			// A run that has started stops at its safe point; a compaction run, or a run that Pi has not started, stops at once.
-			if (params.when !== "now" && agent.status === "running" && agent.run && !agent.launching && !agent.restarting && agent.phase !== "starting") {
+			if (params.when !== "now" && agent.status === "running" && agent.run && !agent.launching && agent.phase !== "starting") {
 				agent.queued = null;
+				agent.rewindAt = null;
 				agent.stopAt = true;
 				team.interrupt(agent.id);
 				return plain(`${retired()}${header(agent)}\n\nIt stops at ${safePoint}; its result arrives then.${footer(agent)}`);
@@ -1795,6 +2007,7 @@ export default function setupParent(pi: ExtensionAPI) {
 	// Waits for the children: Pi exits the process right after shutdown, which would drop pending kill timers.
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		for (const agent of agents.values()) agent.rewindAt = null;
 		await Promise.all([...agents.values()].flatMap((agent) => (agent.run ? [agent.run.shutdown()] : [])));
 	});
 }
