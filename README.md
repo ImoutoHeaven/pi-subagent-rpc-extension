@@ -6,7 +6,7 @@ messages.
 
 ## Requirements and Quickstart
 
-Requires Pi (tested on `1.3.0`, `1.4.0` and `1.5.0`).
+Requires Pi `1.5.2`.
 
 Install into Pi settings so child processes load the extension automatically:
 
@@ -22,9 +22,11 @@ For a single run with `pi -e /path/to/pi-subagent-rpc-extension`, also pass
 
 The extension registers two tools:
 
-- **`subagent`** (`main` only): hires members (`run`), checks progress or
-  results (`status`), stops or retires members (`abort`), compacts member
-  context (`compact`), and switches member model or thinking level (`switch`).
+- **`subagent`** (`main` only): hires members (`run`, with optional `from`/`at`
+  to fork a stopped member's or `main`'s session), checks progress or results
+  (`status`), inspects session trees (`tree`), rewinds member sessions
+  (`rewind`), stops or retires members (`abort`), compacts member context
+  (`compact`), and switches member model or thinking level (`switch`).
 - **`team`** (`main` and all members): posts to the board or sends direct
   messages (`send`), reads threads or direct messages (`history`), waits for
   messages (`wait`), lists the roster (`members`), and sets the topic (`topic`,
@@ -80,7 +82,7 @@ npm test
 ```
 
 Requires Docker and network access. The script runs typechecks, POSIX process
-checks, and E2E tests on Pi `1.3.0`, `1.4.0` and `1.5.0` in temporary containers with
+checks, and E2E tests on Pi `1.5.2` in temporary containers with
 source mounted read-only.
 
 See [`docs/reference.md`](docs/reference.md), [`src/protocol.ts`](src/protocol.ts),

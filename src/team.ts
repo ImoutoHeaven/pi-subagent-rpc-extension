@@ -603,7 +603,25 @@ export function createTeam(pi: ExtensionAPI, host: TeamHost) {
 	/** Appends to the main agent's current branch without starting a turn. */
 	const quietly = (customType: string, content: string, details: object) => pi.sendMessage({ customType, content, display: true, details }, { triggerTurn: false });
 
+	const checkHire = (name: string, description: string) => {
+		if (!NAME.test(name)) throw new Error(`name must match ${NAME.source}`);
+		if (RESERVED.has(name)) throw new Error(`${name} is reserved`);
+		if (retired.has(name)) throw new Error(`${name} is retired; a retired member's name is not reused`);
+		if (members.has(name)) throw new Error(`${name} is already a member; send it a direct message with team send`);
+		const role = description.trim();
+		if (!role) throw new Error("run requires description: the member's lasting role, in one line");
+		if (/[\r\n\u2028\u2029]/.test(role)) throw new Error(`description must be one line of at most ${DESCRIPTION_CHARS} characters`);
+		if (role.length > DESCRIPTION_CHARS) throw new Error(`description is ${role.length} characters, over ${DESCRIPTION_CHARS}; name the member's lasting role in one line`);
+		return role;
+	};
+
 	return {
+		/** The current team's id. */
+		id: () => teamId,
+
+		/** Validates a new member's name and description without writing to the log. */
+		checkHire,
+
 		/**
 		 * Loads the team of the session at `base` (its file path without .jsonl) and returns its members.
 		 * A missing log means a new team, with a new id and no members yet.
@@ -679,14 +697,7 @@ export function createTeam(pi: ExtensionAPI, host: TeamHost) {
 
 		/** Validates a new member's name and description, records it, and announces it on the board; returns the details that mark the announcement seen. */
 		hire(name: string, description: string, cwd: string, args: string[]) {
-			if (!NAME.test(name)) throw new Error(`name must match ${NAME.source}`);
-			if (RESERVED.has(name)) throw new Error(`${name} is reserved`);
-			if (retired.has(name)) throw new Error(`${name} is retired; a retired member's name is not reused`);
-			if (members.has(name)) throw new Error(`${name} is already a member; send it a direct message with team send`);
-			const role = description.trim();
-			if (!role) throw new Error("run requires description: the member's lasting role, in one line");
-			if (/[\r\n\u2028\u2029]/.test(role)) throw new Error(`description must be one line of at most ${DESCRIPTION_CHARS} characters`);
-			if (role.length > DESCRIPTION_CHARS) throw new Error(`description is ${role.length} characters, over ${DESCRIPTION_CHARS}; name the member's lasting role in one line`);
+			const role = checkHire(name, description);
 			const member: MemberRecord = { t: "member", name, description: role, cwd, args };
 			// A board post that notifies no one; one write with the member record, so a failed write leaves neither.
 			const title = `joined: ${name} — ${role}`;

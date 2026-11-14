@@ -14,35 +14,53 @@ Authoritative tool schemas and RPC contracts live in
     including after retirement; use `team send` to message an existing member.
   - `description` (required): One-line role description, up to `100` characters.
   - `message` (required): Initial task prompt.
-  - `model`: `provider/id[:thinking]`. Defaults to the parent's current model
-    and thinking level.
-  - `cwd`: Working directory (resolved from the parent's `cwd`).
+  - `model`: `provider/id[:thinking]`. Defaults to the source member's current
+    model and thinking when `from` names a member, otherwise the parent's.
+  - `cwd`: Working directory (resolved from the parent's `cwd`; defaults to the
+    source member's `cwd` when `from` names a member, otherwise the parent's).
   - `args`: Extra Pi CLI options (`--tools`, `--exclude-tools`, `-e`,
-    `--no-mcp`). Cannot include mode, session, model, provider, or thinking
-    flags (`--mode`, `--print`, `-p`, `--no-session`, `--session`,
+    `--no-mcp`). Defaults to the source member's `args` when `from` names a
+    member, otherwise none. Cannot include mode, session, model, provider, or
+    thinking flags (`--mode`, `--print`, `-p`, `--no-session`, `--session`,
     `--session-id`, `--session-dir`, `--continue`, `-c`, `--resume`, `-r`,
     `--fork`, `--export`, `--model`, `--provider`, `--thinking`), and cannot
     remove the `team` tool or unload this extension.
+  - `from`: Stopped member name (retired allowed) or `"main"` to fork the
+    new member's session from. Copies the source conversation without modifying
+    the source. Fails if a member source is busy (`"<from> is <state>; fork from it once it has stopped"`),
+    has no session file (`"<from> has no session yet"`), or `"main"` has no
+    session file (`"the main session has no session file yet"`). All validation
+    completes before any directory, session file, or team record is created.
+  - `at`: Entry ID from `subagent tree` to fork at (rejected unless `from` is
+    set, except on `rewind`, with `"at applies to rewind and run with from only"`).
+    Defaults to the source's leaf for a member, or before the current assistant
+    turn on `main` (or `main`'s leaf if none). Applies the leaf rule, appends the
+    fork move notice (`[team] This session was forked from ...`), counts
+    inherited branch messages as seen, and leaves context use unknown until
+    the first reply.
   - `waitMs`: `0–240000` (default `30000`). Waits up to `waitMs` for completion
     or an incoming message for `main`.
 - **`status`**: Without `name`, lists non-retired members at once and rejects
   `waitMs`; `team wait` waits for whichever member finishes first. With `name`,
   waits up to `waitMs` (`0–240000`, default `30000`) while busy and returns the
   progress report or final result (also works on retired members).
-- **Waits**: A `run`, `status`, `compact`, or `switch` wait also ends early
-  when a message for `main` is pending, or when another member ends whose
-  result another call returns; the progress report then names that member.
+- **Waits**: A `run`, `status`, `compact`, `rewind` (with `message` and
+  `wake: true`), or `switch` (with `message`) wait also ends early when a
+  message for `main` is pending, or when another member ends whose result
+  another call returns; the progress report then names that member.
 - **`abort`**: Requires `name` and `retire: true | false`, plus optional
   `when: "next" | "now"`.
   - Stops the run or compaction, cancels any queued compaction, and sets the
     abort lock (`stopped (only main wakes it)`). New work from `main` lifts it:
-    a direct message, `switch` with `message`, or a post-compaction run with
-    `message` and `wake: true`. `compact` with `wake: false` preserves the lock.
+    a direct message, `switch` with `message`, `rewind` with `message` and
+    `wake: true`, or a post-compaction run with `message` and `wake: true`.
+    `compact` or `rewind` with `wake: false` preserves the lock.
   - `retire: true` permanently removes the member from the active roster,
     `status` list, Team footers, and `"all"` mentions; future `team send`,
-    `compact`, or `switch` calls targeting it fail. Its session directory,
-    `final.md`, and `team.jsonl` records remain on disk, and the result lists
-    unread direct messages left in its inbox.
+    `compact`, `switch`, `rewind`, or `abort` calls targeting it fail (`status`,
+    `tree`, and `run` with `from` still accept retired members). Its session
+    directory, `final.md`, and `team.jsonl` records remain on disk, and the
+    result lists unread direct messages left in its inbox.
 - **`compact`**: Requires `name`; accepts `instructions` (`<= 8000` chars),
   `message`, `wake` (default `true`; `false` requires `message`), `when`
   (`"next"` or `"now"`), and `waitMs`.
@@ -67,13 +85,50 @@ Authoritative tool schemas and RPC contracts live in
 - **`switch`**: Requires `name` and `model` and/or `thinking` (`off`, `minimal`,
   `low`, `medium`, `high`, `xhigh`, `max`), plus optional `when`, `message`, and
   `waitMs`.
-  - Updates `launchArgs` in `team.jsonl`. When the model changes and
-    `contextTokens` is known, the result notes that the next request on the new
-    model starts without a prompt cache and pays full input price.
+  - Saves the member's model and thinking settings for later runs. When its
+    context use is known, changing the model notes that the next request starts
+    without a prompt cache and pays full input price.
   - Without `message`, a running member switches at its next safe point; a
     stopped or compacting member uses the new settings from its next run.
   - With `message`, a stopped member unlocks and runs on `message` at once; a
     busy member requires `when: "now"` to stop first and launch on `message`.
+- **`tree`**: Requires `name` (works on retired members; rejects extra
+  parameters). Queries a live member process when running, or reads its session
+  file once exited; returns `"<name> has no session yet."` when no session file
+  exists.
+  - Lists entries depth-first, oldest sibling first: `*` marks the active
+    branch, `@` marks the leaf (or its nearest shown ancestor when the actual
+    leaf is a hidden entry), and `  ` marks other branches. Indent grows by two
+    spaces for each sibling after the first at a branch point, keeping linear
+    histories flat.
+  - Shows messages by role, team/custom messages (`custom:<customType>`),
+    compactions, and branch summaries; hidden bookkeeping entries are omitted
+    and their children attach to the nearest shown ancestor. Each summary is one
+    line up to `100` characters (omitting the colon when empty), assistant tool
+    calls append ` [tools: ...]`, and tool results show the tool name. Output is
+    capped at `16000` characters, keeping the last lines with
+    `… <n> earlier lines omitted` after the header line.
+- **`rewind`**: Requires `name` and `at`; rejects retired members. Accepts
+  `message`, `wake` (default `true`; `false` requires `message`), `when: "now"`,
+  and `waitMs`.
+  - A busy member requires `when: "now"` (`"<name> is <state>; rewind with when: now stops it first"`).
+    Cancelling an immediate stop leaves the member stopped and locked without
+    rewinding.
+  - Fails with `"<name> has no session yet"` if the member has no session file.
+    Applies the leaf rule, appends a move notice (`[team] main rewound your session to entry <at>; ...`,
+    including `\n\nThe main agent's message:\n<message>` when `wake` is `false`),
+    makes direct messages held only on the abandoned branch unread so they
+    arrive again at the next run, and leaves context use unknown until the next
+    reply.
+  - With `message` and `wake: true`, unlocks the member and runs `message` from
+    the rewound point; otherwise leaves the member stopped with its lock
+    unchanged.
+- **Leaf rule and move notice** (`rewind` and `run` with `from`/`at`): Unknown
+  `at` fails with `"entry <at> is not in <name>'s session; see subagent tree"`.
+  For a user message or a team/custom message, the leaf becomes its parent (the
+  session start for the first entry, reported as `leaf root`); for any other
+  entry, the leaf becomes `at`. Each move appends a team move notice on the new
+  branch to persist the leaf position without marking any team message seen.
 
 ## 2. Safe Points and Process Termination
 
@@ -85,7 +140,7 @@ finish and before its next model request. A member waiting inside `team wait`
 returns early when `main` queues a safe-point `abort`, `compact`, or `switch`.
 
 For an immediate stop (`abort` with `when: "now"`, `abort` on a compaction run,
-or `compact` / `switch` with `when: "now"`):
+or `compact` / `switch` / `rewind` with `when: "now"`):
 
 1. If Pi has not yet emitted `agent_start` (or `compaction_start` for a
    compaction run), process termination starts immediately.
@@ -189,6 +244,12 @@ or `compact` / `switch` with `when: "now"`):
   sessions use `<tmpdir>/pi-subagent/<sessionId>/`). On load, an unterminated
   tail line in `team.jsonl` gets a trailing newline before new writes, and
   malformed lines are skipped (with a warning when UI is available).
+- **Session file safety**: Before reading or changing a member's session file
+  on disk (`tree` fallback, `rewind`, or `run` with `from`), the parent waits
+  until the member's process has exited, and nothing starts the member meanwhile.
+  While a rewind or fork is in flight, concurrent mutating actions on that
+  member (`abort`, `compact`, `switch`, `rewind`, or another `run` from it) are
+  rejected.
 - **Reopen, fork, and tree navigation**: Reopening a session restores members as
   `stopped`. On `session_start` and `session_tree`, the current branch receives
   missing messages to/from `main` (latest `10` in full, earlier ones counted in
@@ -200,6 +261,6 @@ or `compact` / `switch` with `when: "now"`):
 
 ## 5. Development Checks
 
-`npm test` runs all supported Pi versions in Docker. Select one with
-`PI_VERSION=1.5.0 npm test`. For an existing local development installation,
-`PI_CLI=/path/to/cli.js bash test/local.sh` drives that CLI directly.
+`npm test` runs the suite on Pi `1.5.2` in Docker. For an existing local
+development installation, `PI_CLI=/path/to/cli.js bash test/local.sh` drives
+that CLI directly.

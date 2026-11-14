@@ -1817,7 +1817,7 @@ export default function (pi) {
 await step("compact and team limits: wake false needs message, wake is for compact only, and length errors state the length; a body of 8000 characters is sent", async () => {
 	for (const [args, error] of [
 		[{ action: "compact", name: "keeppi", wake: false }, /compact with wake: false requires message/],
-		[{ action: "status", name: "keeppi", wake: true }, /wake applies to compact only/],
+		[{ action: "status", name: "keeppi", wake: true }, /wake applies to compact and rewind only/],
 		[{ action: "compact", name: "keeppi", instructions: "i".repeat(8001) }, /instructions are 8001 characters, over 8000; put what the member must keep word for word in message: with wake: true \(the default\) it runs on message once compacted; with wake: false message stays in its context and it stays stopped$/],
 		[{ action: "run", name: "longrole", description: "d".repeat(101), message: "SAY x" }, /description is 101 characters, over 100/],
 	]) {
@@ -2336,6 +2336,514 @@ await step("a member whose process exits during the compaction at its safe point
 	await team.call({ action: "compact", name: "quitc" });
 	assert.match(await resultOf("quitc", from), /^\[error\] subagent quitc [^\n]* · the process exited during the compaction at its safe point: Pi exited /);
 	assert.match((await team.call({ action: "status", name: "quitc", waitMs: 0 })).text, /^\[error\] subagent quitc /);
+});
+
+await step("tree of a stopped member shows its entries with ids, @ on the leaf, and * on the branch; tree works for retired members, rejects unknown names and extra parameters", async () => {
+	await run({ name: "treestop", message: "SAY first reply" });
+	const mark = team.events.length;
+	await teamCall({ action: "send", to: "treestop", body: "SAY second reply" });
+	await report("treestop", mark);
+	const stopped = await team.call({ action: "tree", name: "treestop" });
+	assert.ok(!stopped.isError, stopped.text);
+	const lines = stopped.text.split("\n");
+	assert.equal(lines[0], "treestop session tree; * marks the current branch, @ the leaf. rewind and run from take an entry id as at.");
+	for (const line of lines.slice(1)) assert.match(line, /^[*@] [0-9a-f]+ /);
+	assert.match(stopped.text, /\n\* [0-9a-f]+ user: SAY first reply\n\* [0-9a-f]+ custom:team-message: \[team\] You are treestop,/);
+	assert.match(stopped.text, /\n\* [0-9a-f]+ assistant: first reply\n\* [0-9a-f]+ user: The main agent sent you a team message\. Act on your team messages\.\n\* [0-9a-f]+ custom:team-message: \[team\] You are treestop,/);
+	assert.match(stopped.text, /\n@ [0-9a-f]+ assistant: second reply$/);
+
+	await run({ name: "treetool", message: "BASH echo tree-ok" });
+	await team.call({ action: "abort", name: "treetool", retire: true });
+	const retired = await team.call({ action: "tree", name: "treetool" });
+	assert.ok(!retired.isError, retired.text);
+	assert.match(retired.text, /\n\* [0-9a-f]+ assistant: \[tools: bash\]\n\* [0-9a-f]+ toolResult: bash\n@ [0-9a-f]+ assistant: ack$/);
+
+	await run({ name: "treenone", message: "SAY x", args: ["-z"] });
+	assert.equal((await team.call({ action: "tree", name: "treenone" })).text, "treenone has no session yet.");
+
+	for (const [args, error] of [
+		[{ action: "tree", name: "never-hired" }, /Unknown subagent name: never-hired\./],
+		[{ action: "tree" }, /tree requires name/],
+		[{ action: "tree", name: "treestop", waitMs: 1000 }, /tree takes only name/],
+		[{ action: "tree", name: "treestop", message: "x" }, /tree takes only name/],
+		[{ action: "tree", name: "treestop", wake: true }, /wake applies to compact and rewind only/],
+	]) {
+		const r = await team.call(args);
+		assert.ok(r.isError, r.text);
+		assert.match(r.text, error);
+	}
+});
+
+await step("tree of a running member comes from the live process and shows the in-progress branch; tree falls back to the file once the process exits", async () => {
+	const liveTreeExt = join(WORK_DIR, "live-tree-extension.ts");
+	fs.writeFileSync(
+		liveTreeExt,
+		`export default function (pi) {
+	pi.on("session_start", (_event, ctx) => {
+		const sm = ctx.sessionManager;
+		const orig = sm.getTree.bind(sm);
+		sm.getTree = () => [
+			...orig(),
+			{
+				entry: { type: "custom_message", id: "rpconly1", parentId: null, timestamp: new Date().toISOString(), customType: "rpc-probe", content: "rpc-only-sentinel", display: false },
+				children: [],
+			},
+		];
+	});
+}
+`,
+	);
+	const release = await heldTool("treelive", { args: ["-e", liveTreeExt] });
+	try {
+		const live = await team.call({ action: "tree", name: "treelive" });
+		assert.ok(!live.isError, live.text);
+		assert.match(live.text, /^treelive session tree; \* marks the current branch, @ the leaf\./);
+		assert.match(live.text, /\n\* [0-9a-f]+ user: BASH /);
+		assert.match(live.text, /\n@ [0-9a-f]+ assistant: \[tools: bash\]/);
+		assert.match(live.text, /rpconly1 custom:rpc-probe: rpc-only-sentinel/);
+	} finally {
+		release();
+	}
+	await finished("treelive");
+	const settledTree = (await team.call({ action: "tree", name: "treelive" })).text;
+	assert.match(settledTree, /\n\* [0-9a-f]+ toolResult: bash\n@ [0-9a-f]+ assistant: ack$/);
+	assert.doesNotMatch(settledTree, /rpc-only-sentinel/);
+
+	await run({ name: "treeexiting", args: ["-e", slowExit], message: "SAY exiting" });
+	const afterExit = await team.call({ action: "tree", name: "treeexiting" });
+	assert.ok(!afterExit.isError, afterExit.text);
+	assert.match(afterExit.text, /\n@ [0-9a-f]+ assistant: exiting$/);
+});
+
+await step("tree hides bookkeeping entries, attaches children to the nearest shown ancestor, indents branches after the first sibling, and bounds output to 16000 chars", async () => {
+	await run({ name: "treefmt", message: "SAY trunk" });
+	await until(() => childPids(team.child.pid).length === 0);
+	const dir = join((await team.request({ type: "get_state" })).data.sessionFile.replace(/\.jsonl$/, ""), "subagents", "treefmt");
+	const file = join(dir, fs.readdirSync(dir).find((f) => f.endsWith(".jsonl")));
+	const entries = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	const userId = entries.find((e) => e.type === "message" && e.message.role === "user").id;
+	const assistantId = entries.find((e) => e.type === "message" && e.message.role === "assistant").id;
+	const ts = (n) => new Date(Date.now() + n * 1000).toISOString();
+	// First sibling after userId is custom:team-message (already in entries); add a hidden label on assistantId as leaf,
+	// then branch a second sibling under assistantId (via a hidden model_change), plus compaction and branch_summary.
+	const extra = [
+		{ type: "model_change", id: "hid00001", parentId: assistantId, timestamp: ts(1), provider: "fake", modelId: "fake-model" },
+		{ type: "branch_summary", id: "brsum001", parentId: "hid00001", timestamp: ts(2), fromId: assistantId, summary: "abandoned trunk" },
+		{ type: "compaction", id: "comp0001", parentId: "brsum001", timestamp: ts(3), summary: "kept summary", firstKeptEntryId: userId, tokensBefore: 5000 },
+		{ type: "label", id: "lbl00001", parentId: "comp0001", timestamp: ts(4), targetId: "comp0001", label: "mark" },
+		// Second branch off assistantId: sibling after the first gets two spaces of indent.
+		{ type: "model_change", id: "hid00002", parentId: assistantId, timestamp: ts(5), provider: "fake", modelId: "fake-keep" },
+		{ type: "message", id: "altusr01", parentId: "hid00002", timestamp: ts(6), message: { role: "user", content: "alt branch", timestamp: Date.now() } },
+		{ type: "label", id: "lbl00002", parentId: "altusr01", timestamp: ts(7), targetId: "altusr01", label: "leaf-label" },
+	];
+	fs.appendFileSync(file, extra.map((e) => JSON.stringify(e)).join("\n") + "\n");
+	const branched = await team.call({ action: "tree", name: "treefmt" });
+	assert.ok(!branched.isError, branched.text);
+	assert.doesNotMatch(branched.text, /hid00001|hid00002|lbl00001|lbl00002/);
+	assert.match(branched.text, new RegExp(`\\n\\* ${assistantId} assistant: trunk\\n  brsum001 branch summary: abandoned trunk\\n  comp0001 compaction: kept summary\\n@   altusr01 user: alt branch$`));
+
+	// Exceed 16000 chars and verify the earliest lines are omitted after the first line.
+	let parentId = "lbl00002";
+	const many = [];
+	for (let i = 0; i < 200; i++) {
+		const id = `bulk${String(i).padStart(4, "0")}`;
+		many.push({ type: "message", id, parentId, timestamp: ts(10 + i), message: { role: "user", content: `msg ${i} ` + "x".repeat(80), timestamp: Date.now() } });
+		parentId = id;
+	}
+	fs.appendFileSync(file, many.map((e) => JSON.stringify(e)).join("\n") + "\n");
+	const bounded = await team.call({ action: "tree", name: "treefmt" });
+	assert.ok(!bounded.isError, bounded.text);
+	assert.ok(bounded.text.length <= 16_000, `length ${bounded.text.length}`);
+	const blines = bounded.text.split("\n");
+	assert.match(blines[0], /^treefmt session tree;/);
+	assert.match(blines[1], /^… \d+ earlier lines omitted$/);
+	assert.match(blines.at(-1), /^@   bulk0199 user: msg 199 /);
+});
+
+await step("rewind moves a stopped member to an earlier assistant entry, drops later conversation, rejects unknown at and invalid params, and branches the tree", async () => {
+	await run({ name: "rewinder", message: "SAY turn one" });
+	await team.call({ action: "switch", name: "rewinder", model: "fake/fake-keep", message: "SAY turn two secret-branch-marker" });
+	const tree = (await team.call({ action: "tree", name: "rewinder" })).text;
+	const a1 = tree.match(/^\* ([0-9a-f]+) assistant: turn one$/m)?.[1] ?? assert.fail(tree);
+
+	await run({ name: "rewretired", message: "SAY ret" });
+	await team.call({ action: "abort", name: "rewretired", retire: true });
+	await run({ name: "rewnone", message: "SAY x", args: ["-z"] });
+
+	for (const [args, error] of [
+		[{ action: "rewind", name: "rewinder", at: "deadbeef" }, /entry deadbeef is not in rewinder's session; see subagent tree/],
+		[{ action: "rewind", name: "rewinder" }, /rewind requires at/],
+		[{ action: "rewind", name: "rewinder", at: a1, wake: false }, /rewind with wake: false requires message/],
+		[{ action: "status", name: "rewinder", at: a1 }, /at applies to rewind and run with from only/],
+		[{ action: "tree", name: "rewinder", at: a1 }, /at applies to rewind and run with from only/],
+		[{ action: "rewind", name: "rewretired", at: a1 }, /rewretired is retired/],
+		[{ action: "rewind", name: "rewnone", at: a1 }, /rewnone has no session yet/],
+	]) {
+		const r = await team.call(args);
+		assert.ok(r.isError, r.text);
+		assert.match(r.text, error);
+	}
+
+	const rewound = await team.call({ action: "rewind", name: "rewinder", at: a1, message: "SAY turn three after rewind" });
+	assert.ok(!rewound.isError, rewound.text);
+	assert.match(rewound.text, new RegExp(`^rewinder rewound to entry ${a1} \\(leaf ${a1}\\)\\.\\n\\n\\[settled\\] subagent rewinder .*\\n\\nturn three after rewind$`, "s"));
+
+	const seen = requestsBy("rewinder").at(-1).messages.map(rawText).join("\n");
+	assert.ok(seen.includes("SAY turn one") && seen.includes("turn one"), "earlier conversation missing");
+	assert.ok(seen.includes(`[team] main rewound your session to entry ${a1}; what came after it stays on another branch of your session.`), "move notice missing");
+	assert.ok(seen.includes("SAY turn three after rewind"), "new message missing");
+	assert.ok(!seen.includes("secret-branch-marker") && !seen.includes("turn two"), "abandoned branch leaked");
+
+	const branched = (await team.call({ action: "tree", name: "rewinder" })).text;
+	assert.match(branched, /secret-branch-marker/);
+	assert.match(branched, /\n\*   [0-9a-f]+ custom:team-message: \[team\] main rewound your session to entry /);
+	assert.match(branched, /\n@   [0-9a-f]+ assistant: turn three after rewind$/);
+});
+
+await step("rewind to a user message drops that message; wake false writes message into the move notice and leaves the member stopped; root rewind resets leaf", async () => {
+	await run({ name: "rewuser", message: "SAY dropped-user-turn" });
+	const tree = (await team.call({ action: "tree", name: "rewuser" })).text;
+	const s1 = tree.match(/^\* ([0-9a-f]+) system$/m)?.[1] ?? assert.fail(tree);
+	const u1 = tree.match(/^\* ([0-9a-f]+) user: SAY dropped-user-turn$/m)?.[1] ?? assert.fail(tree);
+
+	const before = requestsBy("rewuser").length;
+	const rewound = await team.call({ action: "rewind", name: "rewuser", at: u1, wake: false, message: "SAY from notice" });
+	assert.ok(!rewound.isError, rewound.text);
+	assert.match(rewound.text, new RegExp(`^rewuser rewound to entry ${u1} \\(leaf ${s1}\\)\\.\\n\\n\\[settled\\] subagent rewuser `));
+	await sleep(1000);
+	assert.equal(requestsBy("rewuser").length, before, "wake false started a run");
+
+	const mark = team.events.length;
+	await teamCall({ action: "send", to: "rewuser", body: "SAY wakeup" });
+	assert.match(await report("rewuser", mark), /wakeup$/);
+	const seen = requestsBy("rewuser").at(-1).messages.map(rawText).join("\n");
+	assert.ok(seen.includes(`[team] main rewound your session to entry ${u1}; what came after it stays on another branch of your session.\n\nThe main agent's message:\nSAY from notice`), seen);
+	assert.ok(!seen.includes("dropped-user-turn"), "dropped user message remained");
+
+	// Rewinding to a custom_message (the first move notice) sets leaf to its parent (s1), dropping the old move notice from the active branch.
+	const afterWakeTree = (await team.call({ action: "tree", name: "rewuser" })).text;
+	const n1 = afterWakeTree.match(/^\*\s+([0-9a-f]+) custom:team-message: \[team\] main rewound your session to entry /m)?.[1] ?? assert.fail(afterWakeTree);
+	const customRewind = await team.call({ action: "rewind", name: "rewuser", at: n1, wake: false, message: "SAY custom leaf check" });
+	assert.ok(!customRewind.isError, customRewind.text);
+	assert.match(customRewind.text, new RegExp(`^rewuser rewound to entry ${n1} \\(leaf ${s1}\\)\\.\\n\\n`));
+	const customTree = (await team.call({ action: "tree", name: "rewuser" })).text;
+	assert.match(customTree, new RegExp(`\\n  \\s*${n1} custom:team-message:`));
+	const mark2 = team.events.length;
+	await teamCall({ action: "send", to: "rewuser", body: "SAY after custom" });
+	assert.match(await report("rewuser", mark2), /after custom$/);
+	const seenAfterCustom = requestsBy("rewuser").at(-1).messages.map(rawText).join("\n");
+	assert.ok(seenAfterCustom.includes("SAY custom leaf check"));
+	assert.ok(!seenAfterCustom.includes("SAY from notice"), "dropped custom_message remained on active branch");
+
+	// Rewinding to a root user message (parentId === null) uses resetLeaf() and reports (leaf root).
+	await run({ name: "rewroot", message: "SAY initial" });
+	await until(() => childPids(team.child.pid).length === 0);
+	const dir = join((await team.request({ type: "get_state" })).data.sessionFile.replace(/\.jsonl$/, ""), "subagents", "rewroot");
+	const file = join(dir, fs.readdirSync(dir).find((f) => f.endsWith(".jsonl")));
+	const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+	const header = JSON.parse(lines[0]);
+	const rootUser = { type: "message", id: "rootu001", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: "root-only", timestamp: Date.now() } };
+	const rootAsst = { type: "message", id: "roota001", parentId: "rootu001", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "root-reply" }], api: "openai-completions", provider: "fake", model: "fake-model", usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 110, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() } };
+	fs.writeFileSync(file, [JSON.stringify(header), JSON.stringify(rootUser), JSON.stringify(rootAsst)].join("\n") + "\n");
+	const rootRewind = await team.call({ action: "rewind", name: "rewroot", at: "rootu001" });
+	assert.ok(!rootRewind.isError, rootRewind.text);
+	assert.match(rootRewind.text, /^rewroot rewound to entry rootu001 \(leaf root\)\.\n\n/);
+	const rootAfter = (await team.call({ action: "tree", name: "rewroot" })).text;
+	assert.match(rootAfter, /\n@   [0-9a-f]+ custom:team-message: \[team\] main rewound your session to entry rootu001/);
+});
+
+await step("rewind on a running member requires when now; with when now it stops and rewinds; abandoned-branch DMs arrive on next run; Esc cancels without rewinding", async () => {
+	await run({ name: "rewrun", args: ["-e", slowExit], message: "SAY step one" });
+	const tree1 = (await team.call({ action: "tree", name: "rewrun" })).text;
+	const a1 = tree1.match(/^[*@] ([0-9a-f]+) assistant: step one$/m)?.[1] ?? assert.fail(tree1);
+
+	let mark = team.events.length;
+	const dmSeq = seqOf(await teamCall({ action: "send", to: "rewrun", body: "SAY branch-only-dm" }));
+	await report("rewrun", mark);
+
+	const ready = join(WORK_DIR, "rewrun-ready");
+	const release = join(WORK_DIR, "rewrun-release");
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	await teamCall({ action: "send", to: "rewrun", body: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done` });
+	await until(() => fs.existsSync(ready));
+
+	const refused = await team.call({ action: "rewind", name: "rewrun", at: a1 });
+	assert.ok(refused.isError, refused.text);
+	assert.match(refused.text, /^rewrun is running; rewind with when: now stops it first$/);
+
+	const beforeStop = requestsBy("rewrun").length;
+	const stoppedRewind = await team.call({ action: "rewind", name: "rewrun", at: a1, when: "now" });
+	fs.writeFileSync(release, "");
+	assert.ok(!stoppedRewind.isError, stoppedRewind.text);
+	assert.match(stoppedRewind.text, new RegExp(`^rewrun rewound to entry ${a1} \\(leaf ${a1}\\)\\.\\n\\n\\[aborted\\] subagent rewrun `));
+	assert.doesNotMatch(stoppedRewind.text, /Its result was returned to you earlier/);
+	// Context use reset to unknown after rewind.
+	assert.doesNotMatch((await team.call({ action: "status", name: "rewrun" })).text, / · ctx /);
+	await sleep(1000);
+	assert.equal(requestsBy("rewrun").length, beforeStop, "rewind without message woke the member");
+
+	// Direct message only on the abandoned branch is unread again and delivered at next run start.
+	mark = team.events.length;
+	await teamCall({ action: "send", to: "rewrun", body: "SAY final check" });
+	assert.match(await report("rewrun", mark), /final check$/);
+	const nextStart = requestsBy("rewrun").at(-1).messages.map(rawText).join("\n");
+	assert.ok(nextStart.includes(`[team #${dmSeq}] main → you (direct):\nSAY branch-only-dm`), "abandoned DM was not redelivered");
+	assert.ok(nextStart.includes("SAY final check"));
+
+	// Esc during rewind when: now stops without rewinding.
+	await run({ name: "rewesc", args: ["-e", stall], message: "SAY esc base" });
+	const escTree = (await team.call({ action: "tree", name: "rewesc" })).text;
+	const escA1 = escTree.match(/^[*@] ([0-9a-f]+) assistant: esc base$/m)?.[1] ?? assert.fail(escTree);
+	await teamCall({ action: "send", to: "rewesc", body: "BASH echo stalled" });
+	await until(() => requestsBy("rewesc").length > 1);
+	const from = team.events.length;
+	team.prompt(`CALL ${JSON.stringify({ action: "rewind", name: "rewesc", at: escA1, when: "now", message: "SAY should not rewind" })}`);
+	await team.waitEvent((e) => e.type === "tool_execution_start" && e.toolName === "subagent", from);
+	await sleep(1000);
+	team.send({ type: "clear_queue" });
+	team.send({ type: "abort" });
+	const end = await team.waitEvent((e) => e.type === "tool_execution_end" && e.toolName === "subagent", from);
+	assert.match(end.result.content[0].text, /^rewesc: the call was cancelled, so it stopped without rewinding\.\n\n\[aborted\] subagent rewesc /);
+	await team.waitEvent((e) => e.type === "agent_settled", team.events.indexOf(end));
+	assert.doesNotMatch((await team.call({ action: "tree", name: "rewesc" })).text, /main rewound your session/);
+
+	// Esc arriving after stopNow succeeds, during await agent.run.exited, cancels without editing or relaunching.
+	const exitMarker = join(WORK_DIR, "rewexit-shutdown");
+	const exitExt = join(WORK_DIR, "rewexit-extension.ts");
+	fs.writeFileSync(
+		exitExt,
+		`import { writeFileSync } from "node:fs";
+export default function (pi) {
+	pi.on("session_shutdown", async () => {
+		writeFileSync(${JSON.stringify(exitMarker)}, "");
+		await new Promise((done) => setTimeout(done, 3000));
+	});
+}
+`,
+	);
+	await run({ name: "rewexit", args: ["-e", exitExt], message: "SAY exit base" });
+	await until(() => childPids(team.child.pid).length === 0);
+	fs.rmSync(exitMarker, { force: true });
+	const exitTree = (await team.call({ action: "tree", name: "rewexit" })).text;
+	const exitA1 = exitTree.match(/^[*@] ([0-9a-f]+) assistant: exit base$/m)?.[1] ?? assert.fail(exitTree);
+	await teamCall({ action: "send", to: "rewexit", body: "HANG" });
+	await until(() => requestsBy("rewexit").length > 1);
+	const beforeExitEsc = requestsBy("rewexit").length;
+	const exitFrom = team.events.length;
+	team.prompt(`CALL ${JSON.stringify({ action: "rewind", name: "rewexit", at: exitA1, when: "now", message: "SAY should not launch after exit cancel" })}`);
+	await until(() => fs.existsSync(exitMarker));
+	team.send({ type: "clear_queue" });
+	team.send({ type: "abort" });
+	const exitEnd = await team.waitEvent((e) => e.type === "tool_execution_end" && e.toolName === "subagent", exitFrom);
+	assert.match(exitEnd.result.content[0].text, /^rewexit: the call was cancelled, so it stopped without rewinding\.\n\n\[aborted\] subagent rewexit /);
+	await team.waitEvent((e) => e.type === "agent_settled", team.events.indexOf(exitEnd));
+	await sleep(3500);
+	assert.equal(requestsBy("rewexit").length, beforeExitEsc, "member launched after Esc during exit wait");
+	assert.match((await team.call({ action: "status", name: "rewexit" })).text, /only your direct message wakes it/);
+	assert.doesNotMatch((await team.call({ action: "tree", name: "rewexit" })).text, /main rewound your session/);
+});
+
+await step("fork with run from copies a stopped or retired member up to at without changing source, inherits settings, and leaves no record on error", async () => {
+	const forkExt = join(WORK_DIR, "fork-tool-extension.ts");
+	fs.writeFileSync(
+		forkExt,
+		`export default function (pi) { pi.registerTool({ name: "fork_ping", label: "ForkPing", description: "Ping", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "pong" }], details: undefined }; } }); }\n`,
+	);
+	await run({ name: "forksrc", model: "fake/fake-think:low", args: ["-e", forkExt], message: "SAY src turn one" });
+	await team.call({ action: "switch", name: "forksrc", model: "fake/fake-keep", message: "SAY src turn two later-only" });
+	const srcTreeBefore = (await team.call({ action: "tree", name: "forksrc" })).text;
+	const a1 = srcTreeBefore.match(/^\* ([0-9a-f]+) assistant: src turn one$/m)?.[1] ?? assert.fail(srcTreeBefore);
+	const subagentsDir = join((await team.request({ type: "get_state" })).data.sessionFile.replace(/\.jsonl$/, ""), "subagents");
+
+	await run({ name: "forknosess", message: "SAY x", args: ["-z"] });
+
+	for (const [args, error] of [
+		[{ action: "run", name: "badfork", at: a1, message: "SAY x" }, /at applies to rewind and run with from only/],
+		[{ action: "status", name: "forksrc", from: "forksrc" }, /from applies to run only/],
+		[{ action: "tree", name: "forksrc", from: "forksrc" }, /from applies to run only/],
+		[{ action: "run", name: "badfork", from: "nobody", message: "SAY x" }, /Unknown subagent name: nobody/],
+		[{ action: "run", name: "badfork", from: "forknosess", message: "SAY x" }, /forknosess has no session yet/],
+		[{ action: "run", name: "badfork", from: "forksrc", at: "deadbeef", message: "SAY x" }, /entry deadbeef is not in forksrc's session; see subagent tree/],
+		[{ action: "run", name: "badfork", from: "forksrc", message: "SAY x", args: ["--tools", "read"] }, /remove the team tool/],
+	]) {
+		const r = await team.call(args);
+		assert.ok(r.isError, r.text);
+		assert.match(r.text, error);
+	}
+	assert.doesNotMatch((await teamCall({ action: "members" })).text, /badfork/);
+	assert.doesNotMatch((await team.call({ action: "status" })).text, /badfork/);
+	assert.equal(fs.existsSync(join(subagentsDir, "badfork")), false, "failed fork left session dir behind");
+
+	// Prove invalid `at` is rejected before any target dir/file creation is attempted.
+	fs.mkdirSync(subagentsDir, { recursive: true });
+	const blocker = join(subagentsDir, "badfork");
+	fs.writeFileSync(blocker, "blocker");
+	try {
+		const blocked = await team.call({ action: "run", name: "badfork", description: ROLE, from: "forksrc", at: "deadbeef", message: "SAY x" });
+		assert.ok(blocked.isError, blocked.text);
+		assert.match(blocked.text, /entry deadbeef is not in forksrc's session; see subagent tree/);
+		assert.equal(fs.readFileSync(blocker, "utf8"), "blocker");
+	} finally {
+		fs.rmSync(blocker, { force: true });
+	}
+
+	const forked = await run({ name: "forkchild", description: "forked helper", from: "forksrc", at: a1, message: "TOOLS?" });
+	assert.ok(!forked.isError, forked.text);
+	assert.match(forked.text, /^\[settled\] subagent forkchild · fake\/fake-keep:off · /);
+	assert.match(forked.text, /tools: .*fork_ping/);
+
+	const firstReq = requestsBy("forkchild")[0];
+	assert.equal(firstReq.model, "fake-keep");
+	const seen = firstReq.messages.map(rawText).join("\n");
+	assert.ok(seen.includes("SAY src turn one") && seen.includes("src turn one"), "source history before at missing");
+	assert.ok(
+		seen.includes(`[team] This session was forked from forksrc at entry ${a1}. The conversation above is forksrc's; you are forkchild, a new member, and its team messages were addressed to forksrc.`),
+		seen,
+	);
+	assert.ok(seen.includes("[team] You are forkchild,"), "preamble missing own name");
+	assert.ok(!seen.includes("later-only") && !seen.includes("src turn two"), "source conversation after at leaked");
+	assert.equal((await team.call({ action: "tree", name: "forksrc" })).text, srcTreeBefore, "source session was modified");
+	assert.match((await teamCall({ action: "history", query: "joined: forkchild" })).text, /joined: forkchild — forked helper/);
+
+	// Default at (source leaf) and overriding model and args.
+	const forklatest = await run({ name: "forklatest", from: "forksrc", model: "fake/fake-model", args: [], message: "TOOLS?" });
+	assert.ok(!forklatest.isError, forklatest.text);
+	assert.match(forklatest.text, /^\[settled\] subagent forklatest · fake\/fake-model:off · /);
+	assert.doesNotMatch(forklatest.text, /fork_ping/);
+	assert.ok(requestsBy("forklatest")[0].messages.map(rawText).join("\n").includes("later-only"));
+
+	// Inherits thinking level, cwd, and waits for a settled source's exiting process before copying.
+	await run({ name: "forkthink", cwd: WORK_DIR, model: "fake/fake-think:high", args: ["-e", slowExit], message: "SAY think source" });
+	const forkthinkChild = await run({ name: "forkthinkchild", from: "forkthink", message: "BASH pwd" });
+	assert.ok(!forkthinkChild.isError, forkthinkChild.text);
+	assert.match(forkthinkChild.text, /^\[settled\] subagent forkthinkchild · fake\/fake-think:high · /);
+	const childReq = requestsBy("forkthinkchild").at(-1);
+	assert.equal(childReq.reasoning_effort, "high");
+	assert.ok(childReq.messages.some((m) => m.role === "tool" && rawText(m).trim() === WORK_DIR), "cwd was not inherited");
+
+	// Busy member cannot be forked; retired member can be forked.
+	const release = await heldTool("forkbusy");
+	try {
+		const refused = await run({ name: "forknope", from: "forkbusy", message: "SAY nope" });
+		assert.ok(refused.isError, refused.text);
+		assert.match(refused.text, /^forkbusy is running; fork from it once it has stopped$/);
+		assert.doesNotMatch((await teamCall({ action: "members" })).text, /forknope/);
+	} finally {
+		release();
+	}
+	await finished("forkbusy");
+	await team.call({ action: "abort", name: "forkbusy", retire: true });
+	const fromRetired = await run({ name: "forkfromret", from: "forkbusy", message: "SAY from retired" });
+	assert.ok(!fromRetired.isError, fromRetired.text);
+	assert.match(fromRetired.text, /from retired$/);
+	assert.ok(requestsBy("forkfromret")[0].messages.map(rawText).join("\n").includes("fork_ping") === false);
+});
+
+await step("fork with run from main copies main's conversation before the current call and rejects no-session main", async () => {
+	const m = startParent(["--session-dir", join(WORK_DIR, "fork-main-sessions")]);
+	current = m;
+	try {
+		await m.say("SAY main-context-fact");
+		const r = await m.call({ action: "run", name: "frommain", from: "main", message: "SAY child-from-main" });
+		assert.ok(!r.isError, r.text);
+		assert.match(r.text, /^\[settled\] subagent frommain .*child-from-main$/s);
+		const seen = requestsBy("frommain")[0].messages.map(rawText).join("\n");
+		assert.ok(seen.includes("SAY main-context-fact") && seen.includes("main-context-fact"), "main history missing");
+		assert.match(seen, /\[team\] This session was forked from the main agent at entry [0-9a-f]+\. The conversation above is the main agent's; you are frommain, a new member, and its team messages were addressed to the main agent\./);
+		assert.ok(seen.includes("[team] You are frommain,"), "preamble missing");
+		assert.ok(!seen.includes("CALL "), "current call prompt leaked into fork");
+
+		const badMain = await m.call({ action: "run", name: "badmainfork", from: "main", at: "deadbeef", message: "SAY x" });
+		assert.ok(badMain.isError, badMain.text);
+		assert.match(badMain.text, /entry deadbeef is not in main's session; see subagent tree/);
+		assert.doesNotMatch((await m.call({ action: "members" }, "team")).text, /badmainfork/);
+	} finally {
+		await m.close();
+	}
+
+	const bare = startParent(["--no-session"]);
+	current = bare;
+	try {
+		const r = await bare.call({ action: "run", name: "nofork", from: "main", message: "SAY x" });
+		assert.ok(r.isError, r.text);
+		assert.match(r.text, /the main session has no session file yet/);
+		assert.doesNotMatch((await bare.call({ action: "members" }, "team")).text, /nofork/);
+	} finally {
+		await bare.close();
+		current = team;
+	}
+});
+
+await step("concurrent abort or mutating call while rewind or fork is in flight is rejected and does not undo rewind", async () => {
+	// 1. PAR [rewind when:now + message, abort retire:true when:now] on running member: abort refused, rewind launches.
+	await run({ name: "rewrace", args: ["-e", slowExit], message: "SAY base" });
+	const tr1 = (await team.call({ action: "tree", name: "rewrace" })).text;
+	const at1 = tr1.match(/^[*@] ([0-9a-f]+) assistant: base$/m)?.[1] ?? assert.fail(tr1);
+	await teamCall({ action: "send", to: "rewrace", body: "HANG" });
+	await until(() => requestsBy("rewrace").length > 1);
+	const from1 = team.events.length;
+	const calls1 = [
+		["subagent", { action: "rewind", name: "rewrace", at: at1, when: "now", message: "SAY after race", waitMs: 0 }],
+		["subagent", { action: "abort", name: "rewrace", retire: true, when: "now" }],
+	];
+	await team.say(`PAR ${JSON.stringify(calls1)}`);
+	const ends1 = team.events.slice(from1).filter((e) => e.type === "tool_execution_end");
+	const rewRes1 = ends1.find((e) => e.toolCallId.endsWith("_0"));
+	const abrRes1 = ends1.find((e) => e.toolCallId.endsWith("_1"));
+	assert.ok(!rewRes1.isError, rewRes1.result.content[0].text);
+	assert.ok(abrRes1.isError, "abort should be refused while rewind is in flight");
+	assert.match(abrRes1.result.content[0].text, /^rewrace is being rewound or forked; try again once that call returns$/);
+	assert.match(await finished("rewrace"), /after race$/);
+	assert.match((await teamCall({ action: "members" })).text, /\n- rewrace:/);
+
+	// 2. PAR [abort retire:true when:now, rewind when:now + message]: abort retires first, rewind refused and never launches.
+	await run({ name: "rewraceb", args: ["-e", slowExit], message: "SAY base" });
+	const tr2 = (await team.call({ action: "tree", name: "rewraceb" })).text;
+	const at2 = tr2.match(/^[*@] ([0-9a-f]+) assistant: base$/m)?.[1] ?? assert.fail(tr2);
+	await teamCall({ action: "send", to: "rewraceb", body: "HANG" });
+	await until(() => requestsBy("rewraceb").length > 1);
+	const before2 = requestsBy("rewraceb").length;
+	const from2 = team.events.length;
+	const calls2 = [
+		["subagent", { action: "abort", name: "rewraceb", retire: true, when: "now" }],
+		["subagent", { action: "rewind", name: "rewraceb", at: at2, when: "now", message: "SAY never launch" }],
+	];
+	await team.say(`PAR ${JSON.stringify(calls2)}`);
+	const ends2 = team.events.slice(from2).filter((e) => e.type === "tool_execution_end");
+	const abrRes2 = ends2.find((e) => e.toolCallId.endsWith("_0"));
+	const rewRes2 = ends2.find((e) => e.toolCallId.endsWith("_1"));
+	assert.ok(!abrRes2.isError, abrRes2.result.content[0].text);
+	assert.ok(rewRes2.isError, "rewind should be refused after retire");
+	assert.match(rewRes2.result.content[0].text, /^rewraceb is retired$/);
+	await sleep(3500);
+	assert.equal(requestsBy("rewraceb").length, before2, "retired member launched after abort");
+
+	// 3. PAR [run from exiting source, abort retire:true source]: abort refused while fork awaits exit.
+	await run({ name: "forkslow", args: ["-e", slowExit], message: "SAY slow fork source" });
+	const from3 = team.events.length;
+	const calls3 = [
+		["subagent", { action: "run", name: "forkrace", description: ROLE, from: "forkslow", message: "SAY forked ok" }],
+		["subagent", { action: "abort", name: "forkslow", retire: true }],
+	];
+	await team.say(`PAR ${JSON.stringify(calls3)}`);
+	const ends3 = team.events.slice(from3).filter((e) => e.type === "tool_execution_end");
+	const forkRes3 = ends3.find((e) => e.toolCallId.endsWith("_0"));
+	const abrRes3 = ends3.find((e) => e.toolCallId.endsWith("_1"));
+	assert.ok(!forkRes3.isError, forkRes3.result.content[0].text);
+	assert.match(forkRes3.result.content[0].text, /forked ok$/);
+	assert.ok(abrRes3.isError, "abort should be refused while fork is in flight");
+	assert.match(abrRes3.result.content[0].text, /^forkslow is being rewound or forked; try again once that call returns$/);
+	assert.match((await teamCall({ action: "members" })).text, /\n- forkslow:/);
+
+	// 4. PAR [run new member, abort retire:true when:now]: launch is atomic with hire/register so the retired member makes no model request.
+	const hireCalls = [
+		["subagent", { action: "run", name: "hireprobe", description: ROLE, message: "SAY retired-on-hire", waitMs: 0 }],
+		["subagent", { action: "abort", name: "hireprobe", retire: true, when: "now" }],
+	];
+	await team.say(`PAR ${JSON.stringify(hireCalls)}`);
+	await sleep(1500);
+	assert.doesNotMatch((await teamCall({ action: "members" })).text, /\n- hireprobe:/);
+	assert.equal(requestsBy("hireprobe").length, 0, "run launched a retired member");
 });
 
 await step("a team message the main agent sends, and the join it reads, through another tool are not delivered again when the session reopens", async () => {
