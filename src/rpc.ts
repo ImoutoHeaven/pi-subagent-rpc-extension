@@ -284,11 +284,13 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 	const decoder = new StringDecoder("utf8");
 	let buffer = "";
 	child.stdout.on("data", (chunk) => {
-		buffer += decoder.write(chunk);
-		let newline: number;
-		while ((newline = buffer.indexOf("\n")) !== -1) {
-			const line = buffer.slice(0, newline).replace(/\r$/, "");
-			buffer = buffer.slice(newline + 1);
+		const text = decoder.write(chunk);
+		let start = 0;
+		for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", start)) {
+			const raw = buffer + text.slice(start, newline);
+			buffer = "";
+			start = newline + 1;
+			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
 			if (!line.trim()) continue;
 			let event: unknown;
 			try {
@@ -298,6 +300,7 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 			}
 			handle(event);
 		}
+		buffer += text.slice(start);
 	});
 	let ended = false;
 	const closed = (reason: string, clean = false) => {

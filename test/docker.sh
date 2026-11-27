@@ -3,7 +3,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))"
 docker info >/dev/null
-for version in ${PI_VERSION:-1.5.2}; do
+for version in ${PI_VERSION:-1.6.1}; do
 	echo "=== Pi $version ==="
 	env_args=(-e "PI_VERSION=$version")
 	[ -n "${ONLY:-}" ] && env_args+=(-e "ONLY=$ONLY")

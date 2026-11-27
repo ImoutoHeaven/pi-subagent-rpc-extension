@@ -303,6 +303,6 @@ or `compact` / `switch` / `rewind` with `when: "now"`):
 
 ## 5. Development checks
 
-`npm test` runs the suite on Pi `1.5.2` in Docker. For an existing local
+`npm test` runs the suite on Pi `1.6.1` in Docker. For an existing local
 development installation, `PI_CLI=/path/to/cli.js bash test/local.sh` drives
 that CLI directly.

@@ -6,7 +6,7 @@ messages.
 
 ## Requirements and quickstart
 
-Requires Pi `1.5.2`.
+Requires `@earendil-works/pi-coding-agent` `>=1.5.2 <2.0.0` (tested on Pi `1.6.1`).
 
 Install into Pi settings so child processes load the extension automatically:
 
@@ -88,7 +88,7 @@ npm test
 ```
 
 Requires Docker and network access. The script runs typechecks, POSIX process
-checks, and E2E tests on Pi `1.5.2` in temporary containers with
+checks, and E2E tests on Pi `1.6.1` in temporary containers with
 source mounted read-only.
 
 See [`docs/reference.md`](docs/reference.md), [`src/protocol.ts`](src/protocol.ts),

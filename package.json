@@ -10,7 +10,7 @@
 		"extensions": ["./src/index.ts"]
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-coding-agent": ">=1.5.2 <2.0.0",
 		"typebox": "*"
 	},
 	"scripts": {
