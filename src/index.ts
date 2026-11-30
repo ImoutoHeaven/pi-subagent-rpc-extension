@@ -3,8 +3,8 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import setupChild from "./child.ts";
-import { CHILD_ENV } from "./protocol.ts";
 import setupParent from "./subagent.ts";
+import { CHILD_ENV } from "./wire.ts";
 
 const ROLE: unique symbol = Symbol.for("pi-subagent-rpc-extension.role");
 

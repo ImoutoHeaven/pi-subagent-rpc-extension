@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { CHILD_ENV, type Reply, type Request, TAG } from "./protocol.ts";
+import { CHILD_ENV, type Reply, type Request, TAG } from "./wire.ts";
 
 const ABORT_WAIT_MS = 10_000;
 const KILL_AFTER_MS = 5_000;
