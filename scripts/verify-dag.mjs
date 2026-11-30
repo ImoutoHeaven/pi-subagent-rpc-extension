@@ -29,10 +29,26 @@ const root = resolve(dirname(process.argv[1]), "..");
 const srcDir = join(root, "src");
 const errors = [];
 
-const files = readdirSync(srcDir)
-	.filter((name) => name.endsWith(".ts"))
-	.sort()
-	.map((name) => `src/${name}`);
+function walkTs(dir) {
+	const out = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...walkTs(full));
+		else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+	}
+	return out.sort();
+}
+
+function stripComments(source) {
+	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+}
+
+const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+if (tsconfig.compilerOptions?.paths && Object.keys(tsconfig.compilerOptions.paths).length > 0) {
+	errors.push("tsconfig.json must not define compilerOptions.paths aliases");
+}
+
+const files = walkTs(srcDir).map((abs) => normalize(relative(root, abs)).replaceAll("\\", "/"));
 
 for (const file of files) {
 	if (!LAYERS.has(file)) errors.push(`Unregistered module in src/: ${file}`);
@@ -50,17 +66,18 @@ for (const file of files) {
 	const lines = text.split("\n").length;
 	if (lines > MAX_LOC) errors.push(`${file}: ${lines} LOC exceeds limit ${MAX_LOC}`);
 
-	if (/\bimport\.meta\b/.test(text)) {
+	const cleaned = stripComments(text);
+	if (/\bimport\.meta\b/.test(cleaned)) {
 		errors.push(`${file}: forbidden import.meta (breaks NodeNext tsc without package.json)`);
 	}
-	if (/^await\b/m.test(text)) {
+	if (/^await\b/m.test(cleaned)) {
 		errors.push(`${file}: forbidden top-level await (breaks NodeNext tsc without package.json)`);
 	}
 
 	const edges = [];
 	graph.set(file, edges);
 
-	for (const match of text.matchAll(importRe)) {
+	for (const match of cleaned.matchAll(importRe)) {
 		const spec = match[1];
 		if (spec.startsWith("@/") || spec.startsWith("~/")) {
 			errors.push(`${file}: forbidden path alias import "${spec}"`);
