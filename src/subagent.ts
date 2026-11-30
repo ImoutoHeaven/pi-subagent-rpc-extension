@@ -48,7 +48,8 @@ export default function setupParent(pi: ExtensionAPI) {
 			const mainCtx = delivery.mainContext();
 			if (params.action === "wait") {
 				const ms = Math.min(params.ms ?? DEFAULT_WAIT_MS, MAX_WAIT_MS);
-				const finished = await waits.waitParent(undefined, ms, signal, true, () => delivery.loud() > 0);
+				const ready = ms > 0 && !signal?.aborted && delivery.loud() > 0;
+				const finished = await (ready ? undefined : waits.waitParent(undefined, ms, signal, true));
 				const count = delivery.loud();
 				if (count) return text(`${count} message(s) for you follow this result.${footer.teamFooter(MAIN, mark, mainCtx)}`);
 				if (finished) return text(`Returned early: ${finished} finished; its result is in that call's result.${footer.teamFooter(MAIN, mark, mainCtx)}`);

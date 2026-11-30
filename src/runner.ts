@@ -212,8 +212,8 @@ export function createRunner({ pi, store, waits, teamLog, footer, delivery, team
 			}
 			if (request.op === "wait") {
 				const ms = Math.min(Number(request.ms) || 0, MAX_WAIT_MS);
-				const isReady = () => teamLog.pendingCount(agent.id, seen) > 0 || Boolean(pendingText(agent));
-				await waits.waitMember(agent.id, ms, signal, isReady);
+				const ready = teamLog.pendingCount(agent.id, seen) > 0 || Boolean(pendingText(agent));
+				await (ready ? undefined : waits.waitMember(agent.id, ms, signal));
 				const count = teamLog.pendingCount(agent.id, seen);
 				const mark = String(request.mark ?? "");
 				const mainCtx = delivery.mainContext();

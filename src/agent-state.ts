@@ -315,9 +315,9 @@ export function createWaitRegistry() {
 		for (const wake of [...(memberWaiters.get(name) ?? [])]) wake();
 	};
 
-	const waitMember = (name: string, ms: number, signal: AbortSignal, isReady: () => boolean) =>
+	const waitMember = (name: string, ms: number, signal: AbortSignal) =>
 		new Promise<void>((done) => {
-			if (isReady() || ms <= 0 || signal.aborted) return done();
+			if (ms <= 0 || signal.aborted) return done();
 			const held = memberWaiters.get(name) ?? new Set();
 			memberWaiters.set(name, held);
 			const end = () => {
@@ -331,9 +331,9 @@ export function createWaitRegistry() {
 			held.add(end);
 		});
 
-	const waitParent = (agent: AgentState | undefined, ms: number, signal?: AbortSignal, forTool = false, isReady?: () => boolean) =>
+	const waitParent = (agent: AgentState | undefined, ms: number, signal?: AbortSignal, forTool = false) =>
 		new Promise<string | undefined>((done) => {
-			if ((agent && !busy(agent)) || ms <= 0 || signal?.aborted || (forTool && isReady?.())) return done(undefined);
+			if ((agent && !busy(agent)) || ms <= 0 || signal?.aborted) return done(undefined);
 			const end = (finished?: string) => {
 				clearTimeout(timer);
 				signal?.removeEventListener("abort", stop);

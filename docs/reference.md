@@ -1,8 +1,9 @@
 # pi-subagent-rpc-extension reference
 
 Authoritative tool schemas and RPC contracts live in
-[`src/protocol.ts`](../src/protocol.ts), [`src/subagent.ts`](../src/subagent.ts),
-[`src/team.ts`](../src/team.ts), [`src/child.ts`](../src/child.ts), and
+[`src/wire.ts`](../src/wire.ts), [`src/schemas.ts`](../src/schemas.ts),
+[`src/subagent.ts`](../src/subagent.ts), [`src/team-service.ts`](../src/team-service.ts),
+[`src/child.ts`](../src/child.ts), and
 [`src/rpc.ts`](../src/rpc.ts).
 
 ## 1. `subagent` tool (`main` only)

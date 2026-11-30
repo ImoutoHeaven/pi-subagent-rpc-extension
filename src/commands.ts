@@ -256,7 +256,10 @@ export function createCommands({ pi, store, waits, teamLog, footer, delivery, te
 			footer.markSeen(MAIN, delivery.mainMark(), listed.map((agent) => agent.id), delivery.mainContext());
 			return plain(listed.length ? listed.map(headerOf).join("\n") : "No subagents.");
 		}
-		const waitTool = (agent: AgentState) => waits.waitParent(agent, waitMs, signal, true, () => delivery.loud() > 0);
+		const waitTool = (agent: AgentState) =>
+			busy(agent) && waitMs > 0 && !signal?.aborted && delivery.loud() > 0
+				? Promise.resolve(undefined)
+				: waits.waitParent(agent, waitMs, signal, true);
 		const result = (agent: AgentState, details?: object, lead = "", finished?: string) => {
 			const state = consume(agent, finished, signal);
 			if (details || state.details) pi.appendEntry(SEEN_ENTRY, { ...details, ...state.details });
