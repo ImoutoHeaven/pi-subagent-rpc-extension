@@ -3171,7 +3171,7 @@ await step("a branch that holds a later team message still gets an earlier one i
 	}
 });
 
-await step("after a move to a team message with a summary, that message arrives in full and one notice line counts those the summary covers", async () => {
+await step("after a move to a team message with a summary, one notice line counts the selected message and later ones the summary covers", async () => {
 	const tree = startParent(["--session", treeSession, ...treeArgs]);
 	current = tree;
 	try {
@@ -3180,19 +3180,18 @@ await step("after a move to a team message with a summary, that message arrives 
 		const dm = Number(plain(sent.text).match(/^Sent #(\d+) to uniform \(woken\)\.$/)[1]) + 1;
 		await resultArrives(tree, from);
 		assert.match((await tree.call({ action: "send", title: "after the message", body: "after the message" }, "team")).text, new RegExp(`^Posted #${dm + 1}\\.`));
-		// Pi summarizes the entries after the selected message and moves to its parent, so neither holds the message itself.
+		// Pi moves to the selected message's parent and includes the selected message itself in entriesToSummarize.
 		const target = (await branchOf(tree)).branch.find((e) => e.customType === "team-message" && e.details.seq === dm);
 		await treeTo(tree, target.id, 0);
 		const { branch } = await branchOf(tree);
 		const back = after(branch, target.parentId);
-		assert.deepEqual(back.slice(0, 3), [
+		assert.deepEqual(back.slice(0, 2), [
 			["branch_summary", ""],
-			["team-notice", `[team] The branch summary covers 1 team message to or from you (#${dm + 1}); read them with team history (with: a member, for direct messages; thread: a #seq, for a thread).`],
-			["team-message", `[team #${dm}] uniform → you (direct):\nsummarized`],
+			["team-notice", `[team] The branch summary covers 2 team messages to or from you (#${dm} to #${dm + 1}); read them with team history (with: a member, for direct messages; thread: a #seq, for a thread).`],
 		]);
-		assert.deepEqual(branch.at(-3).details.covered, [dm + 1]);
-		assert.equal(back.length, 4);
-		assert.match(plain(back[3][1]), new RegExp(`^\\[settled\\] subagent uniform[\\s\\S]*team: Sent #${dm} to main\\.$`));
+		assert.deepEqual(branch.at(-2).details.covered, [dm, dm + 1]);
+		assert.equal(back.length, 3);
+		assert.match(plain(back[2][1]), new RegExp(`^\\[settled\\] subagent uniform[\\s\\S]*team: Sent #${dm} to main\\.$`));
 	} finally {
 		await tree.close();
 	}

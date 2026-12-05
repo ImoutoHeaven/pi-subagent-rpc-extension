@@ -7,6 +7,8 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      PI_VERSION: "1.8.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -14,9 +16,9 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install Pi 1.7.0 globally
+      - name: Install Pi globally
         run: |
-          npm install -g --no-audit --no-fund "@earendil-works/pi-coding-agent@1.7.0"
+          npm install -g --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}"
           pi --version
 
       - name: Typecheck under NodeNext without package.json
@@ -24,7 +26,7 @@ jobs:
           mkdir -p /tmp/types
           cp -r src tsconfig.json /tmp/types/
           cd /tmp/types
-          npm install --no-save --no-audit --no-fund typescript@5 @types/node@24 "@earendil-works/pi-coding-agent@1.7.0"
+          npm install --no-save --no-audit --no-fund typescript@5 @types/node@24 "@earendil-works/pi-coding-agent@${PI_VERSION}"
           npx tsc -p tsconfig.json
 
       - name: Verify strict DAG and module hygiene
@@ -44,7 +46,7 @@ jobs:
           export PI_CLI="$(realpath "$(command -v pi)")"
           bash test/local.sh
 
-      - name: Pi 1.7.0 loader, factory isolation and wait checks
+      - name: Pi loader, factory isolation and wait checks
         run: |
           PI_DIR="$(dirname "$(dirname "$(realpath "$(command -v pi)")")")"
           if [ "$(basename "$PI_DIR")" = "dist" ]; then PI_DIR="$(dirname "$PI_DIR")"; fi
