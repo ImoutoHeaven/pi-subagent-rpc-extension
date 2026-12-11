@@ -38,7 +38,7 @@ import { moveTo, openSessionOrThrow, readBranchDetails, rewindNotice, writeFinal
 import { assistantText, oneLine } from "./session-scan.ts";
 import type { TeamLog } from "./team-log.ts";
 import type { TeamEffects, TeamService } from "./team-service.ts";
-import { BODY_CHARS, MAIN, MAX_WAIT_MS, type Reply, type Request } from "./wire.ts";
+import { BODY_CHARS, MAIN, MAX_WAIT_MS, type Reply, type Request, SUBAGENT_NOTICE, SUBAGENT_RESULT, TEAM_MESSAGE } from "./wire.ts";
 
 export interface RunnerDeps {
 	pi: ExtensionAPI;
@@ -57,12 +57,12 @@ export function createRunner({ pi, store, waits, teamLog, footer, delivery, team
 	const deliver = (agent: AgentState) => {
 		if (agent.delivered || delivery.isShuttingDown()) return;
 		agent.delivered = SENT;
-		delivery.notify("subagent-result", agent.id, reportAgent(agent), { ...runKey(agent), status: agent.status }, quiet(agent));
+		delivery.notify(SUBAGENT_RESULT, agent.id, reportAgent(agent), { ...runKey(agent), status: agent.status }, quiet(agent));
 		footer.markSeen(MAIN, delivery.mainMark(), [agent.id], delivery.mainContext());
 	};
 
 	const notice = (agent: AgentState, text: string) => {
-		delivery.notify("subagent-notice", agent.id, `[subagent] ${agent.id} ${text}`, { id: agent.id }, true);
+		delivery.notify(SUBAGENT_NOTICE, agent.id, `[subagent] ${agent.id} ${text}`, { id: agent.id }, true);
 		if (text.includes(ctxText(agent)) && ctxText(agent)) {
 			footer.markSeen(MAIN, delivery.mainMark(), [agent.id], delivery.mainContext(), "ctx");
 		}
@@ -293,7 +293,7 @@ export function createRunner({ pi, store, waits, teamLog, footer, delivery, team
 				agent.phase = "finishing turn";
 				return;
 			case "message_end": {
-				if (event.message?.role === "custom" && agent.keep && event.message.details?.keep === agent.keep.id) agent.kept = true;
+				if (event.message?.role === "custom" && event.message.customType === TEAM_MESSAGE && agent.keep && event.message.details?.keep === agent.keep.id) agent.kept = true;
 				if (event.message?.role !== "assistant") return;
 				if (event.message.provider && event.message.model) setModel(agent, event.message.provider, event.message.model);
 				const usage = event.message.usage;

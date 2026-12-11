@@ -11,6 +11,8 @@ export const CHILD_ENV = "PI_SUBAGENT_CHILD";
 export const TEAM_MESSAGE = "team-message";
 /** Custom message type of the main agent's board digest and stuck-DM notices. */
 export const TEAM_NOTICE = "team-notice";
+export const SUBAGENT_RESULT = "subagent-result";
+export const SUBAGENT_NOTICE = "subagent-notice";
 /** Custom entry type marking what a tool call showed seen on the branch. */
 export const SEEN_ENTRY = "team-seen";
 export const MAIN = "main";

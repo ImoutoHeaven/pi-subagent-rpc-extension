@@ -13,7 +13,7 @@ import { sessionBase } from "./session-ops.ts";
 import { detailsOf } from "./session-scan.ts";
 import { createTeamLog } from "./team-log.ts";
 import { createTeamService } from "./team-service.ts";
-import { DEFAULT_WAIT_MS, type Details, MAIN, MAX_WAIT_MS, SEEN_ENTRY } from "./wire.ts";
+import { DEFAULT_WAIT_MS, type Details, MAIN, MAX_WAIT_MS, SEEN_ENTRY, SUBAGENT_RESULT } from "./wire.ts";
 
 const text = (body: string, details?: object) => ({ content: [{ type: "text" as const, text: body }], details });
 
@@ -113,7 +113,7 @@ export default function setupParent(pi: ExtensionAPI) {
 			if (shown.some((details) => details?.id === agent.id && details.run === agent.startedAt)) continue;
 			agent.delivered = SENT;
 			pi.sendMessage(
-				{ customType: "subagent-result", content: `${runner.reportAgent(agent).trimEnd()}\n\n`, display: true, details: { ...runKey(agent), status: agent.status } },
+				{ customType: SUBAGENT_RESULT, content: `${runner.reportAgent(agent).trimEnd()}\n\n`, display: true, details: { ...runKey(agent), status: agent.status } },
 				{ triggerTurn: false },
 			);
 		}

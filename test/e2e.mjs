@@ -7,6 +7,8 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { detailsOf } from "../src/session-scan.ts";
+
 const { REQUESTS_LOG: REQUESTS, WORK_DIR, PI_CLI } = process.env;
 const host = fileURLToPath(new URL("sdk-host.mjs", import.meta.url));
 /** The PIDs of the processes whose parent is `pid`. */
@@ -179,6 +181,16 @@ async function step(name, fn) {
 		console.log(`      recent events:\n        ${recent.join("\n        ")}`);
 	}
 }
+
+await step("only owned message types supply delivery and team state", async () => {
+	const details = { team: "alpha", seq: 32, board: 98, id: "worker", run: 123, delivery: "token" };
+	const message = { type: "custom_message", details };
+	assert.equal(detailsOf({ ...message, customType: "fixture-message" }), undefined);
+	for (const customType of ["team-message", "team-notice", "subagent-result", "subagent-notice"]) {
+		assert.equal(detailsOf({ ...message, customType }), details);
+	}
+	assert.equal(detailsOf({ type: "custom", customType: "team-seen", data: details }), details);
+});
 
 await step("request log polling waits for complete JSONL records and rejects malformed complete records", async () => {
 	const first = { messages: [{ role: "user", content: "complete record" }] };

@@ -2,14 +2,16 @@
  * Pure Pi SessionEntry scanners and session tree formatting.
  */
 import type { SessionEntry, SessionTreeNode } from "@earendil-works/pi-coding-agent";
-import { type Details, MAX_RESULT_CHARS, SEEN_ENTRY } from "./wire.ts";
+import { type Details, MAX_RESULT_CHARS, SEEN_ENTRY, SUBAGENT_NOTICE, SUBAGENT_RESULT, TEAM_MESSAGE, TEAM_NOTICE } from "./wire.ts";
 
 /** The id of the latest compaction on a branch, or empty: what a team footer has shown is in context since then. */
 export const compactionMark = (entries: SessionEntry[]) => entries.findLast((entry) => entry.type === "compaction")?.id ?? "";
 
+const messageTypes = new Set([TEAM_MESSAGE, TEAM_NOTICE, SUBAGENT_RESULT, SUBAGENT_NOTICE]);
+
 /** The details of a custom message or seen-mark entry, where the extension keeps what a branch has seen. */
 export const detailsOf = (entry: SessionEntry) =>
-	(entry.type === "custom_message" ? entry.details : entry.type === "custom" && entry.customType === SEEN_ENTRY ? entry.data : undefined) as Details;
+	(entry.type === "custom_message" && messageTypes.has(entry.customType) ? entry.details : entry.type === "custom" && entry.customType === SEEN_ENTRY ? entry.data : undefined) as Details;
 
 /** The board cursor of `entries` for `team`: the highest `board` in their details, which every digest carries. */
 export const boardCursor = (entries: SessionEntry[], team: string) =>
