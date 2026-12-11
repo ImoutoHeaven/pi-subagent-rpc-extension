@@ -4469,6 +4469,7 @@ export default function (pi) {
 		const frEnds = p.events.slice(frFrom).filter((e) => e.type === "tool_execution_end");
 		assert.ok(!frEnds.find((e) => e.toolCallId.endsWith("_0")).isError);
 		assert.match(frEnds.find((e) => e.toolCallId.endsWith("_1")).result.content[0].text, /^exitr is forking; try again once that call returns$/);
+		assert.match(await waitDone(p, "exitrfork", frFrom), /^\[settled\] subagent exitrfork /);
 		assert.ok(requestsBy("exitrfork")[0].messages.some((m) => rawText(m).includes("SAY r-drop")), "fork did not see pre-rewind conversation");
 		const rNotice = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-notice" && asMessage(e).details?.id === "exitr" && asMessage(e).content.includes("rewound to entry"), frFrom);
 		const rResumed = await p.waitEvent((e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "exitr" && asMessage(e).content.includes("r-resumed"), p.events.indexOf(rNotice));
@@ -4482,6 +4483,221 @@ export default function (pi) {
 			for (const ext of ["srelease", "brelease", "xrelease"]) fs.writeFileSync(join(gateDir, `${name}.${ext}`), "");
 		}
 		fs.writeFileSync(join(gateDir, "cmp.release"), "");
+		await p.close();
+	}
+});
+
+await step("safe-point controls suppress boundary compaction drafts and unwanted continue at turn_end and agent_before_settle", async () => {
+	const gateDir = join(WORK_DIR, "t4-boundary-gates");
+	fs.mkdirSync(gateDir, { recursive: true });
+	const boundaryExt = join(gateDir, "t4-boundary-compaction.ts");
+	fs.writeFileSync(
+		boundaryExt,
+		`import { existsSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("turn_end", (event, ctx) => {
+		if (ctx.signal?.aborted || !event.toolResults.length) return;
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.tarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		return {
+			entries: [
+				...event.entries,
+				{ type: "custom_message", customType: "boundary-note", content: "boundary note", display: false },
+				{ type: "compaction", summary: "boundary summary", firstKeptEntryId: ctx.sessionManager.getLeafId() },
+			],
+			continue: true,
+		};
+	});
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (event.outcome !== "completed" || ctx.signal?.aborted) return;
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.barm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		return {
+			entries: [
+				...event.entries,
+				{ type: "custom_message", customType: "boundary-note", content: "boundary note", display: false },
+				{ type: "compaction", summary: "boundary summary", firstKeptEntryId: ctx.sessionManager.getLeafId() },
+			],
+			continue: true,
+		};
+	});
+}
+`,
+	);
+	const settleGate = join(gateDir, "t4-settle-gate.ts");
+	fs.writeFileSync(
+		settleGate,
+		`import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+export default function (pi) {
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (event.outcome !== "completed") return;
+		const id = ctx.sessionManager.getSessionId();
+		const arm = join(${JSON.stringify(gateDir)}, \`\${id}.sarm\`);
+		if (!existsSync(arm)) return;
+		unlinkSync(arm);
+		writeFileSync(join(${JSON.stringify(gateDir)}, \`\${id}.sready\`), "");
+		while (!existsSync(join(${JSON.stringify(gateDir)}, \`\${id}.srelease\`))) await new Promise((done) => setTimeout(done, 20));
+	});
+}
+`,
+	);
+	const extPath = fileURLToPath(new URL("..", import.meta.url));
+	const p = startParent(["--session-dir", join(WORK_DIR, "t4-boundary-sessions")]);
+	current = p;
+	const q = (f) => "'" + f.replaceAll("\\", "/").replaceAll("'", "'\\''") + "'";
+	const sessionLines = async (id) => {
+		const dir = join((await p.request({ type: "get_state" })).data.sessionFile.replace(/\.jsonl$/, ""), "subagents", id);
+		return fs
+			.readdirSync(dir)
+			.filter((file) => file.endsWith(".jsonl"))
+			.flatMap((file) => fs.readFileSync(join(dir, file), "utf8").split("\n"));
+	};
+	const countCompactions = async (id) => (await sessionLines(id)).filter((line) => line.includes('"type":"compaction"')).length;
+	const hasBoundaryNote = async (id) => (await sessionLines(id)).some((line) => line.includes('"customType":"boundary-note"'));
+	const runTurnEndTest = async (name, args, instructions, afterMsg, expectBoundaryRun) => {
+		const ready = join(gateDir, `${name}.ready`);
+		const release = join(gateDir, `${name}.release`);
+		const from = p.events.length;
+		await p.call({
+			action: "run",
+			name,
+			model: "fake/fake-keep",
+			args,
+			message: `BASH : > ${q(ready)}; while [ ! -f ${q(release)} ]; do sleep 0.05; done`,
+			waitMs: 0,
+		});
+		await until(() => fs.existsSync(ready));
+		fs.writeFileSync(join(gateDir, `${name}.tarm`), "");
+		await p.call({ action: "compact", name, instructions, message: `SAY ${afterMsg}` });
+		fs.writeFileSync(release, "");
+		const done = await waitDone(p, name, from);
+		assert.match(done, new RegExp(`^\\[settled\\] subagent ${name} [^\\n]* · compacted [\\d.]+K?→[\\d.]+K? \\(manual\\)\\n\\n${afterMsg}$`));
+		assert.equal(requestsBy(name).length, 2);
+		assert.equal(fs.existsSync(join(gateDir, `${name}.tarm`)), !expectBoundaryRun);
+		assert.equal(await hasBoundaryNote(name), expectBoundaryRun);
+		const seen = requestsBy(name).at(-1).messages.map(rawText).join("\n");
+		assert.ok(seen.includes(`fixed summary: ${instructions}`), seen);
+		assert.ok(!seen.includes("boundary summary"), seen);
+		assert.equal(await countCompactions(name), 1);
+		await until(() => childPids(p.child.pid).length === 0);
+	};
+	try {
+		// 1. Boundary-compaction extension loaded BEFORE pi-subagent-rpc-extension at turn_end + queued compact(instructions).
+		await runTurnEndTest("bturn1", ["--no-extensions", "-e", boundaryExt, "-e", compactor, "-e", extPath], "keep turn boundary", "after-turn-1", true);
+
+		// 2. Symmetric reverse load order at turn_end: pi-subagent-rpc-extension loaded BEFORE boundary-compaction extension.
+		await runTurnEndTest("bturn2", ["--no-extensions", "-e", extPath, "-e", boundaryExt, "-e", compactor], "keep reverse turn", "after-turn-2", false);
+
+		// 3. agent_before_settle with boundary-compaction extension BEFORE pi-subagent-rpc-extension + unread DM (stop: true).
+		const dmFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "bsetdm.sarm"), "");
+		await p.call({
+			action: "run",
+			name: "bsetdm",
+			model: "fake/fake-keep",
+			args: ["--no-extensions", "-e", settleGate, "-e", boundaryExt, "-e", compactor, "-e", extPath],
+			message: "SAY settle-dm-first",
+			waitMs: 0,
+		});
+		await until(() => fs.existsSync(join(gateDir, "bsetdm.sready")));
+		fs.writeFileSync(join(gateDir, "bsetdm.barm"), "");
+		await p.call({ action: "compact", name: "bsetdm", instructions: "keep settle dm", message: "SAY after-settle-dm" });
+		await p.call({ action: "send", to: "bsetdm", body: "SAY dm-along-settle" }, "team");
+		fs.writeFileSync(join(gateDir, "bsetdm.srelease"), "");
+		const dmDone = await waitDone(p, "bsetdm", dmFrom);
+		assert.match(dmDone, /^\[settled\] subagent bsetdm [^\n]* · compacted [\d.]+K?→[\d.]+K? \(manual\)\n\nafter-settle-dm$/);
+		assert.equal(requestsBy("bsetdm").length, 2);
+		assert.ok(!fs.existsSync(join(gateDir, "bsetdm.barm")));
+		assert.ok(await hasBoundaryNote("bsetdm"));
+		const dmSeen = requestsBy("bsetdm").at(-1).messages.map(rawText).join("\n");
+		assert.ok(dmSeen.includes("fixed summary: keep settle dm") && dmSeen.includes("SAY dm-along-settle"), dmSeen);
+		assert.ok(!dmSeen.includes("boundary summary"), dmSeen);
+		assert.equal(await countCompactions("bsetdm"), 1);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 4a. agent_before_settle with boundary-compaction extension BEFORE pi-subagent-rpc-extension + empty inbox (suppressBoundary: true, wake: true).
+		const ewFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "bsetwake.sarm"), "");
+		await p.call({
+			action: "run",
+			name: "bsetwake",
+			model: "fake/fake-keep",
+			args: ["--no-extensions", "-e", settleGate, "-e", boundaryExt, "-e", compactor, "-e", extPath],
+			message: "SAY empty-wake-first",
+			waitMs: 0,
+		});
+		await until(() => fs.existsSync(join(gateDir, "bsetwake.sready")));
+		fs.writeFileSync(join(gateDir, "bsetwake.barm"), "");
+		await p.call({ action: "compact", name: "bsetwake", instructions: "keep empty wake", message: "SAY after-empty-wake" });
+		fs.writeFileSync(join(gateDir, "bsetwake.srelease"), "");
+		const ewSettled = await p.waitEvent(
+			(e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "bsetwake" && asMessage(e).details?.status === "settled",
+			ewFrom,
+		);
+		assert.match(trimmed(asMessage(ewSettled)).content, /^\[settled\] subagent bsetwake [^\n]* · 1 turns [^\n]*\n\nempty-wake-first$/);
+		const ewResumed = await p.waitEvent(
+			(e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "bsetwake" && asMessage(e).content.includes("after-empty-wake"),
+			p.events.indexOf(ewSettled) + 1,
+		);
+		assert.match(trimmed(asMessage(ewResumed)).content, /^\[settled\] subagent bsetwake [^\n]* · compacted [\d.]+K?→[\d.]+K? \(manual\)\n\nafter-empty-wake$/);
+		await p.waitEvent((e) => e.type === "agent_settled", p.events.indexOf(ewResumed));
+		assert.equal(requestsBy("bsetwake").length, 2);
+		assert.ok(!fs.existsSync(join(gateDir, "bsetwake.barm")));
+		assert.ok(await hasBoundaryNote("bsetwake"));
+		const ewSeen = requestsBy("bsetwake").at(-1).messages.map(rawText).join("\n");
+		assert.ok(ewSeen.includes("fixed summary: keep empty wake"), ewSeen);
+		assert.ok(!ewSeen.includes("boundary summary"), ewSeen);
+		assert.equal(await countCompactions("bsetwake"), 1);
+		await until(() => childPids(p.child.pid).length === 0);
+
+		// 4b. agent_before_settle with boundary-compaction extension BEFORE pi-subagent-rpc-extension + empty inbox (suppressBoundary: true, wake: false).
+		const wfFrom = p.events.length;
+		fs.writeFileSync(join(gateDir, "bsetkeep.sarm"), "");
+		await p.call({
+			action: "run",
+			name: "bsetkeep",
+			model: "fake/fake-keep",
+			args: ["--no-extensions", "-e", settleGate, "-e", boundaryExt, "-e", compactor, "-e", extPath],
+			message: "SAY empty-keep-first",
+			waitMs: 0,
+		});
+		await until(() => fs.existsSync(join(gateDir, "bsetkeep.sready")));
+		fs.writeFileSync(join(gateDir, "bsetkeep.barm"), "");
+		await p.call({ action: "compact", name: "bsetkeep", instructions: "keep wake false", message: "SAY kept-at-settle", wake: false });
+		fs.writeFileSync(join(gateDir, "bsetkeep.srelease"), "");
+		const wfSettled = await p.waitEvent(
+			(e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "bsetkeep" && asMessage(e).details?.status === "settled",
+			wfFrom,
+		);
+		assert.match(trimmed(asMessage(wfSettled)).content, /^\[settled\] subagent bsetkeep [^\n]* · 1 turns [^\n]*\n\nempty-keep-first$/);
+		const wfCompacted = await p.waitEvent(
+			(e) => asMessage(e)?.customType === "subagent-result" && asMessage(e).details?.id === "bsetkeep" && asMessage(e).details?.status === "compacted",
+			p.events.indexOf(wfSettled) + 1,
+		);
+		assert.match(trimmed(asMessage(wfCompacted)).content, /^\[compacted\] subagent bsetkeep [^\n]* \(manual\)\n\nYour message waits in its context for its next run\.$/);
+		await until(() => childPids(p.child.pid).length === 0);
+		assert.equal(requestsBy("bsetkeep").length, 1, "wake: false auto-woke after settle");
+		assert.ok(!fs.existsSync(join(gateDir, "bsetkeep.barm")));
+		assert.ok(await hasBoundaryNote("bsetkeep"));
+		assert.equal(await countCompactions("bsetkeep"), 1);
+		const wfWakeFrom = p.events.length;
+		await p.call({ action: "send", to: "bsetkeep", body: "SAY after-wake-false" }, "team");
+		assert.match(await waitDone(p, "bsetkeep", wfWakeFrom), /after-wake-false$/);
+		assert.equal(requestsBy("bsetkeep").length, 2);
+		const wfSeen = requestsBy("bsetkeep").at(-1).messages.map(rawText).join("\n");
+		assert.ok(wfSeen.includes("fixed summary: keep wake false") && wfSeen.includes("SAY kept-at-settle"), wfSeen);
+		assert.ok(!wfSeen.includes("boundary summary"), wfSeen);
+		await until(() => childPids(p.child.pid).length === 0);
+	} finally {
+		for (const name of ["bturn1", "bturn2", "bsetdm", "bsetwake", "bsetkeep"]) {
+			for (const ext of ["release", "srelease"]) fs.writeFileSync(join(gateDir, `${name}.${ext}`), "");
+		}
 		await p.close();
 	}
 });

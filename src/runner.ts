@@ -197,7 +197,12 @@ export function createRunner({ pi, store, waits, teamLog, footer, delivery, team
 			if (request.op === "inbox") {
 				if (request.boundary === "settle" && agent.run && agent.status === "running") {
 					const messages = teamLog.buildInbox(agent.id, seen);
-					if (messages.length) {
+					if (messages.length || request.continuing === "queued") {
+						const stop = await atSafePoint(agent, agent.run);
+						if (stop) return stop;
+					} else if (agent.queued || agent.rewindAt || agent.stopAt) {
+						return { ok: true, messages: [], suppressBoundary: true };
+					} else if (request.continuing === "boundary" && agent.switchAt) {
 						const stop = await atSafePoint(agent, agent.run);
 						if (stop) return stop;
 					}

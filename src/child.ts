@@ -2,7 +2,7 @@
  * Inside a subagent: the team tool and inbox pulls at safe points, both answered by the parent.
  * There is no subagent tool here, which keeps delegation one level deep.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BoundaryState, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { teamDescription, teamParameters } from "./schemas.ts";
 import { boardCursor, compactionMark, detailsOf, notesIn, seenIn } from "./session-scan.ts";
 import { DEFAULT_WAIT_MS, type Delivery, MAX_WAIT_MS, type Reply, type Request, SEEN_ENTRY, TAG, TEAM_MESSAGE } from "./wire.ts";
@@ -20,6 +20,7 @@ async function ask(ctx: ExtensionContext, request: Request, signal?: AbortSignal
 }
 
 const text = (body: string, details?: object) => ({ content: [{ type: "text" as const, text: body }], details });
+const dropCompactions = (entries: BoundaryState["entries"]) => ({ entries: entries.filter((entry) => entry.type !== "compaction"), continue: false });
 
 export default function setupChild(pi: ExtensionAPI) {
 	let teamId = "";
@@ -28,10 +29,14 @@ export default function setupChild(pi: ExtensionAPI) {
 		return { seen: [...seenIn(details, teamId)], notes: [...notesIn(details, teamId)] };
 	};
 
-	const pull = async (ctx: ExtensionContext, digest = false, boundary?: "turn" | "settle") => {
+	const pull = async (ctx: ExtensionContext, digest = false, boundary?: "turn" | "settle", continuing?: "boundary" | "queued") => {
 		const board = digest ? { board: boardCursor(ctx.sessionManager.getBranch(), teamId) } : {};
-		const { messages = [], board: cursor, stop } = await ask(ctx, { op: "inbox", ...held(ctx), ...board, ...(boundary ? { boundary } : {}) }, ctx.signal);
-		return { messages, cursor, stop };
+		const { messages = [], board: cursor, stop, suppressBoundary } = await ask(
+			ctx,
+			{ op: "inbox", ...held(ctx), ...board, ...(boundary ? { boundary } : {}), ...(continuing !== undefined ? { continuing } : {}) },
+			ctx.signal,
+		);
+		return { messages, cursor, stop, suppressBoundary };
 	};
 
 	const drafts = (messages: Delivery[], cursor?: number) =>
@@ -78,10 +83,26 @@ export default function setupChild(pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
-		if (event.outcome !== "completed" || !event.toolResults.length) return;
-		const { messages, cursor, stop } = await pull(ctx, true, "turn");
-		if (stop) return ctx.abort();
-		if (messages.length) return { entries: [...event.entries, ...drafts(messages, cursor)] };
+		if (ctx.signal?.aborted) return dropCompactions(event.entries);
+		if (event.outcome !== "completed") return;
+		const hasTools = event.toolResults.length > 0;
+		const continuing = hasTools ? undefined : ctx.hasPendingMessages() ? "queued" : event.continue ? "boundary" : undefined;
+		const hasCompaction = event.entries.some((entry) => entry.type === "compaction");
+		if (!hasTools && !continuing && !hasCompaction) return;
+		let pulled;
+		try {
+			pulled = await pull(ctx, hasTools, hasTools ? "turn" : "settle", continuing);
+		} catch (error) {
+			if (ctx.signal?.aborted) return dropCompactions(event.entries);
+			throw error;
+		}
+		const { messages, cursor, stop, suppressBoundary } = pulled;
+		if (stop) {
+			ctx.abort();
+			return dropCompactions(event.entries);
+		}
+		if (suppressBoundary) return dropCompactions(event.entries);
+		if ((hasTools || continuing) && messages.length) return { entries: [...event.entries, ...drafts(messages, cursor)] };
 	});
 
 	pi.on("session_compact", async (event, ctx) => {
@@ -93,9 +114,22 @@ export default function setupChild(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_before_settle", async (event, ctx) => {
+		if (ctx.signal?.aborted) return dropCompactions(event.entries);
 		if (event.outcome !== "completed") return;
-		const { messages, stop } = await pull(ctx, false, "settle");
-		if (stop) return ctx.abort();
+		const continuing = ctx.hasPendingMessages() ? "queued" : event.continue ? "boundary" : undefined;
+		let pulled;
+		try {
+			pulled = await pull(ctx, false, "settle", continuing);
+		} catch (error) {
+			if (ctx.signal?.aborted) return dropCompactions(event.entries);
+			throw error;
+		}
+		const { messages, stop, suppressBoundary } = pulled;
+		if (stop) {
+			ctx.abort();
+			return dropCompactions(event.entries);
+		}
+		if (suppressBoundary) return dropCompactions(event.entries);
 		if (messages.length) return { entries: [...event.entries, ...drafts(messages)], continue: true };
 	});
 }

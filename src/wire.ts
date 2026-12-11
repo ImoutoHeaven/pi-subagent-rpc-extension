@@ -54,7 +54,7 @@ export interface Delivery {
 
 export type Request =
 	| { op: "start" }
-	| { op: "inbox"; seen: number[]; notes: string[]; board?: number; boundary?: "turn" | "settle" }
+	| { op: "inbox"; seen: number[]; notes: string[]; board?: number; boundary?: "turn" | "settle"; continuing?: "boundary" | "queued" }
 	| { op: "wait"; seen: number[]; notes: string[]; ms: number; mark: string }
 	| { op: "compacted" }
 	| ({ op: "team"; mark: string } & TeamParams);
@@ -66,10 +66,10 @@ export type Reply =
 			team?: string;
 			preamble?: string;
 			messages?: Delivery[];
-			count?: number;
 			board?: number;
 			covered?: number[];
 			stop?: boolean;
+			suppressBoundary?: boolean;
 			keep?: string;
 	  }
 	| { error: string };

@@ -306,12 +306,13 @@ export function startRun(options: { cwd: string; args: string[]; launch: Launch;
 	const closed = (reason: string, clean = false) => {
 		if (ended) return;
 		ended = true;
-		// A process that exits with chained commands left, or before one answered, ends its run there.
-		const interrupted = chained.length > 0 || stepping || (inChain && !replied);
+		// A process that exits with chained commands left, or before the active command answered, ends its run there.
+		const interruptedChain = chained.length > 0 || stepping || (inChain && !replied);
+		const interrupted = interruptedChain || !replied;
 		chained = [];
 		if (aborting) finish("aborted", null, "main");
 		else if (clean && !busy && !compacting && !gate && !interrupted) conclude();
-		else finish("error", `${interrupted ? "the process exited during the compaction at its safe point: " : ""}${reason}${stderr.trim() ? `\n${stderr.trim()}` : ""}`);
+		else finish("error", `${interruptedChain ? "the process exited during the compaction at its safe point: " : ""}${reason}${stderr.trim() ? `\n${stderr.trim()}` : ""}`);
 		markExited();
 	};
 	child.on("error", (error) => closed(`could not run Pi: ${error.message}`));

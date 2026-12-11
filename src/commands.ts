@@ -277,7 +277,8 @@ export function createCommands({ pi, store, waits, teamLog, footer, delivery, te
 		const agent = store.get(params.name ?? "");
 		if (!agent) throw new Error(`Unknown subagent name: ${params.name}. Known: ${[...store.keys()].join(", ") || "none"}`);
 		if (params.action === "tree") return executeTree(agent, signal);
-		if (params.action !== "status" && teamLog.isRetired(agent.id)) throw new Error(`${agent.id} is retired`);
+		const forceKillRetired = params.action === "abort" && params.when === "now" && params.retire === true && busy(agent);
+		if (params.action !== "status" && !forceKillRetired && teamLog.isRetired(agent.id)) throw new Error(`${agent.id} is retired`);
 		if (params.action === "status") return result(agent, undefined, "", await waitTool(agent));
 		if (agent.control) throw new Error(`${agent.id} is ${agent.control}; try again once that call returns`);
 		const doneStopped = (lead: string, stopped?: { text: string; details?: object }) => {
@@ -332,7 +333,7 @@ export function createCommands({ pi, store, waits, teamLog, footer, delivery, te
 			const occupied = busy(agent) || Boolean(agent.queued) || Boolean(agent.launching);
 			if (params.when !== "now") {
 				if (agent.stopAt) throw new Error(`${agent.id} already has a stop queued`);
-				if (agent.queued) throw new Error(`${agent.id} already has a compaction queued; rewind with when: now stops it first`);
+				if (agent.queued || agent.resuming) throw new Error(`${agent.id} already has a compaction queued; rewind with when: now stops it first`);
 				if (agent.status === "compacting") throw new Error(`${agent.id} is compacting; rewind with when: now stops it first`);
 			}
 			agent.control = "rewinding";
@@ -490,10 +491,11 @@ export function createCommands({ pi, store, waits, teamLog, footer, delivery, te
 		}
 
 		if (typeof params.retire !== "boolean") throw new Error("abort requires retire: true or false");
-		if (params.retire) teamService.retire(agent.id);
+		const alreadyRetired = teamLog.isRetired(agent.id);
+		if (params.retire && !alreadyRetired) teamService.retire(agent.id);
 		agent.locked = true;
 		const retiredText = () => {
-			if (!params.retire) return "";
+			if (!params.retire || alreadyRetired) return "";
 			const unread = teamLog.unreadSeqs(agent.id);
 			const left = unread.length ? ` ${agent.id} had ${unread.length} unread message${unread.length === 1 ? "" : "s"}: ${unread.map((seq) => `#${seq}`).join(", ")}.` : "";
 			return `${agent.id} is retired: it left the team; its session and final.md stay.${left}\n\n`;
